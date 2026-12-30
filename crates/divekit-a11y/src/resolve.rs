@@ -17,15 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Native window IDs are opaque; never reinterpret a compositor UUID as an HWND.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "platform", rename_all = "snake_case")]
-pub enum NativeWindow {
-    Win32 { hwnd: isize },
-    MacOs { cg_window_id: u32 },
-    X11 { xid: u32 },
-    Wayland { wayland_id: String },
-}
+pub use xa11y_core::provider::NativeWindow;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowKey {
@@ -38,6 +30,13 @@ pub struct WindowKey {
 }
 
 impl WindowKey {
+    pub fn win32_hwnd(&self) -> Result<isize, ResolveError> {
+        match self.native {
+            NativeWindow::Win32 { hwnd } => Ok(hwnd),
+            _ => Err(ResolveError::StaleRef("expected Win32 window".into())),
+        }
+    }
+
     pub fn verify(&self, live: &Self) -> Result<(), ResolveError> {
         if self != live {
             return Err(ResolveError::StaleRef(
@@ -77,10 +76,8 @@ impl RefLanding {
 /// A saved reference to one element, captured from one window of one process.
 #[derive(Clone, Debug)]
 pub struct SavedRef {
-    /// Top-level (or host) window the element was captured from.
-    pub window_hwnd: isize,
-    /// Owning process id of the captured window.
-    pub pid: u32,
+    pub window: WindowKey,
+    pub(crate) index: Option<usize>,
     /// Opaque provider handle minted at capture time, when the provider keeps one.
     pub element_handle: Option<u64>,
     /// Platform identity retained from capture; `None` for a tokenless capture.
@@ -241,8 +238,7 @@ pub trait SavedRefResolver {
     /// complete observation, each paired with its platform identity.
     fn enumerate_window_elements(
         &self,
-        window_hwnd: isize,
-        pid: u32,
+        window: &WindowKey,
     ) -> Result<Vec<(xa11y_core::ElementData, xa11y_core::NodeIdentity)>, ResolveError>;
 }
 
@@ -354,7 +350,7 @@ fn resolve_by_proof(
     old_identity: Option<&xa11y_core::NodeIdentity>,
     landing: RefLanding,
 ) -> Result<ResolvedRef, ResolveError> {
-    let window = format!("{:#x}", entry.window_hwnd);
+    let window = format!("{:?}", entry.window.native);
     if !entry.capture_proof_unique {
         return Err(ResolveError::UnprovenCapture(format!(
             "saved ref on window {window} was not proven unique at capture; refusing to re-match by proof"
@@ -369,7 +365,7 @@ fn resolve_by_proof(
         )));
     }
     let mut matches: Vec<(xa11y_core::ElementData, xa11y_core::NodeIdentity)> = resolver
-        .enumerate_window_elements(entry.window_hwnd, entry.pid)?
+        .enumerate_window_elements(&entry.window)?
         .into_iter()
         .filter(|(element, _)| predicate.matches(element))
         .collect();
@@ -465,8 +461,7 @@ mod tests {
 
         fn enumerate_window_elements(
             &self,
-            _window_hwnd: isize,
-            _pid: u32,
+            _window: &WindowKey,
         ) -> Result<Vec<(ElementData, NodeIdentity)>, ResolveError> {
             self.enumerate_calls.set(self.enumerate_calls.get() + 1);
             self.window.borrow().clone()
@@ -475,8 +470,13 @@ mod tests {
 
     fn saved_ref() -> SavedRef {
         SavedRef {
-            window_hwnd: 0x100,
-            pid: 4242,
+            window: WindowKey {
+                native: NativeWindow::Win32 { hwnd: 0x100 },
+                pid: 4242,
+                process_instance: "test".into(),
+                session_generation: 1,
+            },
+            index: None,
             element_handle: Some(7),
             retained_identity: Some(identity("1.2")),
             role: Role::Button,

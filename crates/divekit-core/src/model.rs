@@ -38,6 +38,23 @@ pub struct CapabilityState {
     pub blocked_by: BTreeMap<String, String>,
 }
 
+impl CapabilityState {
+    /// Device resolves opaque references at dispatch. This never implies input permission.
+    pub const SEMANTIC_REFS: &'static str = "semantic_refs";
+    /// Adapter forwards the original batch to the target action kernel.
+    pub const REMOTE_BATCH: &'static str = "remote_batch";
+
+    pub fn remote_batch(&self) -> bool {
+        self.usable.iter().any(|op| op == Self::REMOTE_BATCH)
+            && !self.blocked_by.contains_key(Self::REMOTE_BATCH)
+    }
+
+    pub fn semantic_refs(&self) -> bool {
+        self.usable.iter().any(|op| op == Self::SEMANTIC_REFS)
+            && !self.blocked_by.contains_key(Self::SEMANTIC_REFS)
+    }
+}
+
 /// Physical and logical screen geometry versioned monotonically by `rev`.
 pub type TargetGeometry = divekit_screen_wire::TargetGeometry<Rect>;
 
@@ -80,6 +97,16 @@ impl FrameTransform {
     }
 }
 
+/// Identity issued by a remote action kernel. Stored with the exact local writer
+/// ticket so concurrent observations never substitute the most recent shot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFrame {
+    pub shot_id: Option<String>,
+    pub context_id: String,
+    pub target_generation: u64,
+    pub geometry_rev: u64,
+}
+
 /// Authoritative reference to an observed frame used as an anti-stale geometry guard.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrameRef {
@@ -91,6 +118,8 @@ pub struct FrameRef {
     pub captured_at_ms: u64,
     pub passive: bool,
     pub transform: FrameTransform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteFrame>,
 }
 
 /// Encoded image format for single-frame observations.
@@ -344,8 +373,18 @@ impl ActionCoordinates {
         index: usize,
         step: &'a ActionStep,
     ) -> Result<Cow<'a, ActionStep>, (&'static str, String)> {
+        self.prepare_step_with_capabilities(kind, index, step, &CapabilityState::default())
+    }
+
+    pub fn prepare_step_with_capabilities<'a>(
+        &self,
+        kind: DeviceKind,
+        index: usize,
+        step: &'a ActionStep,
+        caps: &CapabilityState,
+    ) -> Result<Cow<'a, ActionStep>, (&'static str, String)> {
         let projected = self.map_step(index, step)?;
-        step.check_device_support(kind)?;
+        step.check_device_support(kind, caps)?;
         Ok(projected)
     }
 }
@@ -422,10 +461,16 @@ pub enum ActionStep {
         button: MouseButton,
         #[serde(default, alias = "durationMs")]
         duration_ms: Option<u64>,
+        /// Explicit interpolation count, independent of duration and adapter defaults.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u32>,
     },
+    /// Omit both coordinates to scroll at the current pointer without moving it.
     Scroll {
-        x: f64,
-        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
         #[serde(default, alias = "deltaX")]
         delta_x: f64,
         #[serde(default, alias = "deltaY")]
@@ -490,21 +535,27 @@ impl ActionStep {
         }
     }
 
-    fn check_device_support(&self, kind: DeviceKind) -> Result<(), (&'static str, String)> {
+    fn check_device_support(
+        &self,
+        kind: DeviceKind,
+        caps: &CapabilityState,
+    ) -> Result<(), (&'static str, String)> {
         use ActionStep::*;
-        if self.ref_id().is_some() {
+        if self.ref_id().is_some() && !caps.semantic_refs() {
             return Err((
                 "unsupported_step",
-                "device adapter has no semantic resolver".into(),
+                "device adapter has no usable semantic resolver".into(),
             ));
         }
-        if matches!(self, Click { count: 0, .. }) && kind != DeviceKind::LocalDisplay {
+        if matches!(self, Click { count: 0, .. } | ClickRef { count: 0, .. })
+            && kind != DeviceKind::LocalDisplay
+        {
             return Err((
                 "invalid_input",
                 "remote click count must be positive".into(),
             ));
         }
-        if kind == DeviceKind::V42Desktop {
+        if kind == DeviceKind::V42Desktop && !caps.remote_batch() {
             match self {
                 Click { modifiers, .. } if !modifiers.is_empty() => {
                     return Err((
@@ -512,7 +563,9 @@ impl ActionStep {
                         "V42 click modifiers not negotiated".into(),
                     ));
                 }
-                Move { .. }
+                ClickRef { .. }
+                | TypeRef { .. }
+                | Move { .. }
                 | Click { .. }
                 | Drag { .. }
                 | Scroll { .. }
@@ -526,12 +579,12 @@ impl ActionStep {
         Ok(())
     }
 
-    fn has_point(&self) -> bool {
+    pub fn has_point(&self) -> bool {
         matches!(
             self,
             Self::Move { .. }
                 | Self::Click { .. }
-                | Self::Scroll { .. }
+                | Self::Scroll { x: Some(_), .. }
                 | Self::Drag { .. }
                 | Self::LongPress { .. }
                 | Self::MouseDown { x: Some(_), .. }
@@ -546,6 +599,16 @@ impl ActionStep {
             *y = f64::from(py - coords.content.y);
             Ok(())
         };
+        self.validate()?;
+        if !self.has_point() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut mapped = self.clone();
+        mapped.map_coordinates(map)?;
+        Ok(Cow::Owned(mapped))
+    }
+
+    fn validate(&self) -> Result<(), String> {
         match self {
             Self::ClickRef { ref_id, .. } | Self::TypeRef { ref_id, .. }
                 if ref_id.trim().is_empty() =>
@@ -576,19 +639,30 @@ impl ActionStep {
             Self::Shell { argv, .. } if argv.first().is_none_or(|arg| arg.trim().is_empty()) => {
                 return Err("empty shell command".into());
             }
-            Self::MouseDown { x, y, .. } | Self::MouseUp { x, y, .. }
+            Self::Scroll { x, y, .. }
+            | Self::MouseDown { x, y, .. }
+            | Self::MouseUp { x, y, .. }
                 if x.is_some() != y.is_some() =>
             {
                 return Err("pointer coordinates require both x and y".into());
             }
-            _ if !self.has_point() => return Ok(Cow::Borrowed(self)),
             _ => {}
         }
-        let mut mapped = self.clone();
-        match &mut mapped {
+        Ok(())
+    }
+
+    fn map_coordinates(
+        &mut self,
+        map: impl Fn(&mut f64, &mut f64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match self {
             Self::Click { x, y, .. }
             | Self::Move { x, y }
-            | Self::Scroll { x, y, .. }
+            | Self::Scroll {
+                x: Some(x),
+                y: Some(y),
+                ..
+            }
             | Self::LongPress { x, y, .. }
             | Self::MouseDown {
                 x: Some(x),
@@ -612,7 +686,7 @@ impl ActionStep {
             }
             _ => {}
         }
-        Ok(Cow::Owned(mapped))
+        Ok(())
     }
 }
 
@@ -706,12 +780,23 @@ impl ActionEnvelope {
                 ));
             }
         }
+        if let Some(kind) = kind
+            && caps.remote_batch()
+        {
+            for (index, step) in self.steps.iter().enumerate() {
+                step.validate()
+                    .map_err(|msg| ("invalid_input", format!("step {index}: {msg}")))?;
+                step.check_device_support(kind, caps)?;
+            }
+            // The target owns the shot transform and resolves semantic refs at write time.
+            return Ok(Vec::new());
+        }
         let tf = self.frame_ref.as_ref().map(|f| &f.transform);
         let coords = ActionCoordinates::for_steps(self.coordinate_mode, geometry, tf, &self.steps)?;
         let mut native = Vec::new();
         for (index, step) in self.steps.iter().enumerate() {
             if let Some(kind) = kind {
-                coords.prepare_step(kind, index, step)?;
+                coords.prepare_step_with_capabilities(kind, index, step, caps)?;
             } else {
                 native.push(coords.map_step(index, step)?.into_owned());
             }
@@ -864,3 +949,59 @@ impl From<divekit_screen_wire::StreamFrameError> for DeviceError {
 }
 
 pub use divekit_contract::now_unix_ms;
+
+#[test]
+fn fusion_remote_refs_require_a_usable_resolver_and_write_permission() {
+    let env = ActionEnvelope {
+        binding: Binding {
+            runtime_instance: uuid::Uuid::nil(),
+            key: "v42:a:desktop".into(),
+            connection_generation: 1,
+            geometry_rev: 1,
+        },
+        lease_epoch: 1,
+        lease_id: None,
+        owner_id: "a".into(),
+        frame_ref: None,
+        call_id: "click-type".into(),
+        coordinate_mode: CoordinateMode::ImagePixels,
+        steps: serde_json::from_value(serde_json::json!([
+            {"kind":"click_ref", "ref_id":"opaque:2"},
+            {"kind":"type_ref", "ref_id":"opaque:1", "text":"字"}
+        ]))
+        .unwrap(),
+        observe_after: false,
+        override_human_takeover: None,
+    };
+    let geometry = TargetGeometry {
+        rev: 1,
+        source_px: (10, 20),
+        logical_px: (10, 20),
+        origin_px: (0, 0),
+        crop: None,
+        content_rect: Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 20,
+        },
+        rotation: 0,
+        dpi: 96.,
+        display_id: None,
+    };
+    let run = |caps: &CapabilityState| env.preflight(caps, Some(DeviceKind::V42Desktop), &geometry);
+    let mut caps = CapabilityState {
+        supported: vec!["semantic_refs".into()],
+        usable: vec!["act".into()],
+        ..Default::default()
+    };
+    assert_eq!(run(&caps).unwrap_err().0, "unsupported_step");
+    caps.usable.push("semantic_refs".into());
+    assert!(run(&caps).unwrap().is_empty()); // Device receives original, unprojected envelope.
+    caps.blocked_by
+        .insert("semantic_refs".into(), "unavailable".into());
+    assert_eq!(run(&caps).unwrap_err().0, "unsupported_step");
+    caps.blocked_by.clear();
+    caps.usable.remove(0);
+    assert_eq!(run(&caps).unwrap_err().0, "unsupported_capability");
+}

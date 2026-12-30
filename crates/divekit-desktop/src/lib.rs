@@ -12,6 +12,9 @@ pub mod control;
 #[path = "desktop/events.rs"]
 pub mod desktop;
 
+#[cfg(feature = "input-monitor")]
+pub mod input_monitor;
+
 #[cfg(feature = "input-events")]
 pub mod input_events {
     pub use crate::control::{GlobalHotkeyEvent, PhysicalInputAction, PhysicalInputTracker};

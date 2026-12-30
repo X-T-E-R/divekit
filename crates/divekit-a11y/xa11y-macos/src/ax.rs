@@ -5892,6 +5892,20 @@ impl Provider for MacOSProvider {
         Ok(out)
     }
 
+    fn native_window(&self, element: &ElementData) -> Result<xa11y_core::provider::NativeWindow> {
+        extern "C" {
+            fn _AXUIElementGetWindow(element: AXUIElementRef, id: *mut u32) -> i32;
+        }
+        let ax = self.get_cached(element.handle)?;
+        let mut cg_window_id = 0;
+        // SAFETY: the cached AX object stays retained through the call and ID is writable.
+        let status = unsafe { _AXUIElementGetWindow(ax.as_ptr(), &mut cg_window_id) };
+        if status != 0 || cg_window_id == 0 {
+            return Err(Error::platform(i64::from(status), "AX window has no CGWindowID"));
+        }
+        Ok(xa11y_core::provider::NativeWindow::MacOs { cg_window_id })
+    }
+
     fn identity(&self, element: &ElementData) -> Result<xa11y_core::NodeIdentity> {
         let ax = self.get_cached(element.handle)?;
         let process = element

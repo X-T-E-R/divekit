@@ -10,8 +10,8 @@ description = "RustCUA cross-platform accessibility facade, saved-ref landing, a
 
 [features]
 default = ["tree", "semantic-actions", "capture", "physical-input"]
-tree = ["dep:xa11y-windows", "dep:xa11y-linux", "dep:xa11y-macos", "dep:windows", "xa11y-linux?/tree"]
-semantic-actions = ["tree", "xa11y-linux?/semantic-actions"]
+tree = ["dep:xa11y-windows", "dep:xa11y-linux", "dep:xa11y-macos", "xa11y-linux?/tree"]
+semantic-actions = ["tree", "dep:windows", "xa11y-linux?/semantic-actions"]
 physical-input = ["tree", "xa11y-windows?/physical-input", "xa11y-linux?/physical-input", "xa11y-macos?/physical-input"]
 capture = ["tree", "dep:windows-core", "xa11y-windows?/capture", "xa11y-linux?/capture", "xa11y-macos?/capture",
     "windows/Foundation", "windows/Graphics", "windows/Graphics_Capture", "windows/Graphics_DirectX",

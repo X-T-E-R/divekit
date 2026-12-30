@@ -8,7 +8,6 @@ use std::sync::mpsc;
 use windows_sys::Win32::{
     Foundation::{LRESULT, POINT, WAIT_FAILED, WPARAM},
     System::{
-        LibraryLoader::GetModuleHandleW,
         Threading::{GetCurrentProcessId, GetCurrentThreadId},
     },
     UI::Input::KeyboardAndMouse::*,
@@ -20,16 +19,9 @@ use hotkey_claims::{HeldKeys, Route};
 use win32_plan::overlay_presses::{self, OverlayPress};
 use win32_plan::{absolute, is_extended_key, symbol_keys};
 
-/// Tag stamped into `dwExtraInfo` on every input event Kiki injects via `SendInput`.
-/// The low-level mouse and keyboard hooks short-circuit on this tag so Kiki's own
-/// synthetic input never reaches the coexistence tracker or the input stream.
-pub const KIKI_SYNTHETIC_INPUT_TAG: usize = 0x4444_5645;
-
-/// Returns `true` when `extra_info` carries Kiki's own `SendInput` tag.
-#[inline]
-pub fn is_own_synthetic_tag(extra_info: usize) -> bool {
-    extra_info == KIKI_SYNTHETIC_INPUT_TAG
-}
+pub(super) use crate::input_monitor::windows::Hooks;
+use crate::input_monitor::windows::{mouse_kind, source};
+pub use crate::input_monitor::{KIKI_SYNTHETIC_INPUT_TAG, is_own_synthetic_tag};
 
 const MARKER: usize = KIKI_SYNTHETIC_INPUT_TAG;
 
@@ -874,14 +866,6 @@ thread_local! {
     static WATCH: OnceCell<Watch> = const { OnceCell::new() };
 }
 
-fn source(flags: u32, injected: u32, marker: usize) -> InputSource {
-    if flags & injected != 0 || is_own_synthetic_tag(marker) {
-        InputSource::Synthetic
-    } else {
-        InputSource::Physical
-    }
-}
-
 impl Watch {
     fn emit(&self, source: InputSource, kind: InputKind) {
         self.tx.send(InputEvent {
@@ -905,25 +889,7 @@ impl Watch {
             return;
         }
         let origin = source(event.flags, LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED, event.dwExtraInfo);
-        let kind = match message {
-            WM_MOUSEMOVE => InputKind::Motion {
-                dx: f64::from(event.pt.x) - f64::from(previous.x),
-                dy: f64::from(event.pt.y) - f64::from(previous.y),
-            },
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                let raw = i32::from((event.mouseData >> 16) as i16);
-                let steps = raw / WHEEL_DELTA as i32;
-                InputKind::Scroll {
-                    delta: if steps == 0 { raw.signum() } else { steps },
-                }
-            }
-            _ => {
-                let button = match message {
-                    WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
-                    WM_RBUTTONDOWN | WM_RBUTTONUP => MouseButton::Right,
-                    WM_MBUTTONDOWN | WM_MBUTTONUP => MouseButton::Middle,
-                    _ => return,
-                };
+        let Some(kind) = mouse_kind(message, event, previous, || {
                 #[cfg(feature = "win32-overlay")]
                 let at = Instant::now();
                 // Windows may dispatch the hook in a virtualized DPI context,
@@ -945,13 +911,8 @@ impl Watch {
                         },
                     );
                 }
-                InputKind::Button {
-                    button,
-                    pressed: matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN),
-                    on_overlay,
-                }
-            }
-        };
+                on_overlay
+        }) else { return; };
         self.emit(origin, kind);
     }
 
@@ -1120,31 +1081,9 @@ unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     if route == Route::Pass { next } else { 1 }
 }
 
-pub(super) struct Hooks([HHOOK; 2]);
-
 impl Hooks {
     pub(super) fn install() -> io::Result<Self> {
-        let mut hooks = Self([null_mut(); 2]);
-        let module = unsafe { GetModuleHandleW(null()) };
-        let callbacks: [(WINDOWS_HOOK_ID, HOOKPROC); 2] =
-            [(WH_MOUSE_LL, Some(mouse_hook)), (WH_KEYBOARD_LL, Some(key_hook))];
-        for (handle, (id, callback)) in hooks.0.iter_mut().zip(callbacks) {
-            *handle = unsafe { SetWindowsHookExW(id, callback, module, 0) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(hooks)
-    }
-}
-
-impl Drop for Hooks {
-    fn drop(&mut self) {
-        for handle in self.0 {
-            if !handle.is_null() {
-                unsafe { UnhookWindowsHookEx(handle) };
-            }
-        }
+        Self::install_pair(Some(mouse_hook), Some(key_hook))
     }
 }
 

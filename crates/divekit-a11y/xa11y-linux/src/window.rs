@@ -145,6 +145,19 @@ impl WindowManager {
         }
     }
 
+    pub(crate) fn native_window(&self, element: &ElementData) -> Result<xa11y_core::provider::NativeWindow> {
+        use xa11y_core::provider::NativeWindow;
+        match &self.backend {
+            WindowBackend::X11(backend) => backend.with_server_grab(|conn| {
+                backend.resolve(conn, element).map(|xid| NativeWindow::X11 { xid })
+            }),
+            WindowBackend::Sway(backend) => Ok(NativeWindow::Wayland {
+                wayland_id: backend.resolve(element)?.id.to_string(),
+            }),
+            WindowBackend::Unavailable(reason) => Err(window_unavailable(reason)),
+        }
+    }
+
     pub(crate) fn uses_native(&self) -> bool {
         matches!(
             &self.backend,

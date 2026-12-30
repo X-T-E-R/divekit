@@ -100,7 +100,6 @@ pub static HUD: Mutex<HudState> = Mutex::new(HudState {
 
 unsafe extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
-    fn CGPreflightListenEventAccess() -> bool;
     fn CGEventSourceButtonState(source: Source, button: Button) -> bool;
     // CGEvent::new_scroll_event is behind core-graphics' optional highsierra feature.
     fn CGEventCreateScrollWheelEvent2(
@@ -174,9 +173,8 @@ fn lock_input_or_reset(input: &Mutex<Input>) -> MutexGuard<'_, Input> {
     })
 }
 
-pub fn marker() -> i64 {
-    0x4453_4b44_0000_0000 | i64::from(std::process::id())
-}
+pub use crate::input_monitor::marker;
+use crate::input_monitor::platform::{CGPreflightListenEventAccess, modifier};
 
 fn event_error(_: ()) -> DesktopError {
     DesktopError::Backend("CGEventCreate".into())
@@ -339,18 +337,6 @@ fn button_events(button: MouseButton) -> (Button, Event, Event, Event) {
             OtherMouseUp,
             OtherMouseDragged,
         ),
-    }
-}
-
-fn modifier(code: u16) -> Flags {
-    match code {
-        KeyCode::COMMAND | KeyCode::RIGHT_COMMAND => Flags::CGEventFlagCommand,
-        KeyCode::SHIFT | KeyCode::RIGHT_SHIFT => Flags::CGEventFlagShift,
-        KeyCode::OPTION | KeyCode::RIGHT_OPTION => Flags::CGEventFlagAlternate,
-        KeyCode::CONTROL | KeyCode::RIGHT_CONTROL => Flags::CGEventFlagControl,
-        KeyCode::FUNCTION => Flags::CGEventFlagSecondaryFn,
-        KeyCode::CAPS_LOCK => Flags::CGEventFlagAlphaShift,
-        _ => Flags::empty(),
     }
 }
 

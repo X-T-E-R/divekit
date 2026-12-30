@@ -1149,8 +1149,8 @@ async fn split_b_batch_capability_modifier_pair_and_cold_preview() {
             button: MouseButton::Left,
         },
         ActionStep::Scroll {
-            x: 5.,
-            y: 4.,
+            x: Some(5.),
+            y: Some(4.),
             delta_x: f64::NAN,
             delta_y: 1.,
         },
@@ -1161,6 +1161,7 @@ async fn split_b_batch_capability_modifier_pair_and_cold_preview() {
             end_y: 0.,
             button: MouseButton::Left,
             duration_ms: None,
+            steps: None,
         },
         ActionStep::Wake,
     ] {

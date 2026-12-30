@@ -14,10 +14,14 @@ workspace = true
 [features]
 default = ["driver"]
 input-events = ["dep:tokio", "dep:serde"]
-driver = ["input-events", "dep:divekit-frame", "dep:futures", "dep:image", "dep:serde_json", "dep:thiserror",
+input-monitor = ["input-events", "dep:windows-sys", "dep:core-graphics", "dep:x11rb", "dep:libc"]
+driver = ["input-monitor", "x11rb/randr", "x11rb/render", "x11rb/shape", "x11rb/xfixes", "x11rb/xtest", "x11rb/xkb", "x11rb/composite", "x11rb/shm", "x11rb/image",
+    "windows-sys/Win32_Graphics_Dwm", "windows-sys/Win32_Graphics_Gdi", "windows-sys/Win32_System_Com",
+    "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_System_Threading", "windows-sys/Win32_UI_HiDpi",
+    "windows-sys/Win32_UI_Input_KeyboardAndMouse", "windows-sys/Win32_UI_Shell", "dep:divekit-frame", "dep:futures", "dep:image", "dep:serde_json", "dep:thiserror",
     "tokio/macros", "tokio/rt-multi-thread", "tokio/sync", "tokio/process", "tokio/io-util", "tokio/net", "tokio/fs",
-    "dep:tokio-util", "dep:tracing", "dep:uuid", "dep:xxhash-rust", "dep:libc", "dep:tiny-skia", "dep:x11rb",
-    "dep:divekit-a11y", "dep:windows-sys", "dep:core-graphics", "dep:foreign-types", "dep:cc"]
+    "dep:tokio-util", "dep:tracing", "dep:uuid", "dep:xxhash-rust", "dep:tiny-skia",
+    "dep:divekit-a11y", "dep:foreign-types", "dep:cc"]
 desktop-direct = ["driver", "divekit-contract/desktop-direct", "dep:url"]
 e1-server = ["driver", "dep:divekit-local-ipc", "dep:rmp-serde"]
 wic-jpeg = ["driver", "divekit-frame/wic-jpeg"]
@@ -48,7 +52,7 @@ libc = { version = "0.2", optional = true }
 tiny-skia = { optional = true, version = "0.12", default-features = false, features = ["std", "simd"] }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable"] }
-x11rb = { optional = true, version = "0.14", default-features = false, features = ["randr", "render", "shape", "xfixes", "xinput", "xtest", "xkb", "composite", "shm", "image"] }
+x11rb = { optional = true, version = "0.14", default-features = false, features = ["xinput"] }
 zbus = { version = "6.6", optional = true, default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -57,9 +61,7 @@ zbus = { version = "6.6", default-features = false, features = ["tokio", "servic
 [target.'cfg(windows)'.dependencies]
 divekit-a11y = { optional = true, path = "../divekit-a11y" }
 windows-sys = { optional = true, version = "0.101", features = [
-    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Com",
-    "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading",
-    "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

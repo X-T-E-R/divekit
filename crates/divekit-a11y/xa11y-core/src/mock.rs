@@ -531,6 +531,11 @@ impl Provider for MockProvider {
             .collect())
     }
 
+    fn native_window(&self, el: &ElementData) -> Result<crate::provider::NativeWindow> {
+        serde_json::from_value(el.raw.get("native_window").cloned().unwrap_or_default())
+            .map_err(|e| Error::platform(-1, e.to_string()))
+    }
+
     fn identity(&self, el: &ElementData) -> Result<crate::identity::NodeIdentity> {
         if let Some(e) = self
             .identity_errors

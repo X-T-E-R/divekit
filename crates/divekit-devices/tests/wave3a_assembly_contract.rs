@@ -600,6 +600,7 @@ async fn rfb_adapter_real_loopback_connect_observe_act_stream_and_takeover() {
             lease_id: Some(lease.lease_id),
             owner_id: "agent-rfb".to_owned(),
             frame_ref: Some(FrameRef {
+                remote: None,
                 binding: frame.frame_ref.binding.clone(),
                 observation_id: frame.frame_ref.observation_id,
                 source_seq: frame.frame_ref.source_seq,
@@ -1240,6 +1241,7 @@ async fn r1_f01_cross_target_release_isolation_and_inflight_drag_takeover_abort(
                         end_y: 5.0,
                         button: MouseButton::Left,
                         duration_ms: Some(1_500),
+                        steps: None,
                     }],
                     observe_after: false,
                     override_human_takeover: Some(false),
@@ -3573,6 +3575,7 @@ async fn r2_f01_b09_nonblocking_rfb_connect_release_takeover_abort_and_pve_qga_a
                         end_y: 5.0,
                         button: MouseButton::Left,
                         duration_ms: Some(1_500),
+                        steps: None,
                     }],
                     observe_after: false,
                     override_human_takeover: Some(false),

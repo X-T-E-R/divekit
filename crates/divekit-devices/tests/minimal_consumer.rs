@@ -120,6 +120,7 @@ impl DeviceAdapter for SlowMockAdapter {
         let passive = options.passive;
         Box::pin(async move {
             Ok(AdapterObserveOutput {
+                remote: None,
                 observation_id: if passive { 0 } else { 1 },
                 source_seq: 1,
                 captured_at_ms: now_unix_ms(),

@@ -115,9 +115,7 @@ impl Win32AutomationHost {
         window: crate::WindowKey,
         options: &CaptureOptions,
     ) -> Result<crate::WindowSnapshot, ResolveError> {
-        let crate::NativeWindow::Win32 { hwnd } = window.native else {
-            return Err(ResolveError::Backend("Win32 host requires an HWND".into()));
-        };
+        let hwnd = window.win32_hwnd()?;
         let root = self.window_root(hwnd).map_err(ResolveError::Backend)?;
         let root = Element::new(root, Arc::clone(&self.provider) as Arc<dyn Provider>);
         crate::WindowSnapshot::capture(window, &root, options)
@@ -138,8 +136,13 @@ impl Win32AutomationHost {
             .map_err(|error| format!("identity(handle={:#x}) failed: {error}", element.handle))?;
         let class_name = class_name_of(element).or_else(|| self.provider.element_class_name(element).ok().flatten());
         let mut saved = SavedRef {
-            window_hwnd,
-            pid,
+            window: crate::WindowKey {
+                native: crate::NativeWindow::Win32 { hwnd: window_hwnd },
+                pid,
+                process_instance: retained_identity.process_key().to_owned(),
+                session_generation: 0,
+            },
+            index: None,
             element_handle: Some(element.handle),
             retained_identity: Some(retained_identity),
             role: element.role,
@@ -187,10 +190,9 @@ impl SavedRefResolver for Win32AutomationHost {
 
     fn enumerate_window_elements(
         &self,
-        window_hwnd: isize,
-        pid: u32,
+        window: &crate::WindowKey,
     ) -> Result<Vec<(ElementData, NodeIdentity)>, ResolveError> {
-        self.bridge().enumerate_window_elements(window_hwnd, pid)
+        self.bridge().enumerate_window_elements(window)
     }
 }
 

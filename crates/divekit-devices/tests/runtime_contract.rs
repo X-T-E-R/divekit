@@ -426,6 +426,7 @@ impl DeviceAdapter for PostDispatchBreakAdapter {
         let enc = options.encoding;
         Box::pin(async move {
             Ok(AdapterObserveOutput {
+                remote: None,
                 observation_id: 1,
                 source_seq: 1,
                 captured_at_ms: now_unix_ms(),
@@ -787,6 +788,7 @@ async fn verify_or_update_golden_fixtures_1_to_1_with_compiled_dtos() {
             let enc = options.encoding;
             Box::pin(async move {
                 Ok(AdapterObserveOutput {
+                    remote: None,
                     observation_id: 1,
                     source_seq: 1,
                     captured_at_ms: 1_766_800_000_000,
@@ -1833,8 +1835,8 @@ async fn f04_image_pixels_scaling_modifiers_multimonitor_isolation_active_roi_an
                         modifiers: Vec::new(),
                     },
                     ActionStep::Scroll {
-                        x: 500.0,
-                        y: 500.0,
+                        x: Some(500.0),
+                        y: Some(500.0),
                         delta_x: 0.0,
                         delta_y: 50.0,
                     },
@@ -6594,6 +6596,7 @@ async fn v2_r3_02_r3_04_f4_content_rect_rev_bump_and_observe_after_error_and_sta
                     ObserveMode::StaleSameSeq => {
                         let cur = seq.load(Ordering::SeqCst).max(1);
                         Ok(AdapterObserveOutput {
+                            remote: None,
                             encoding: FrameEncoding::Png,
                             width: 1000,
                             height: 800,
@@ -6621,6 +6624,7 @@ async fn v2_r3_02_r3_04_f4_content_rect_rev_bump_and_observe_after_error_and_sta
                     ObserveMode::Normal => {
                         let next = seq.fetch_add(1, Ordering::SeqCst) + 1;
                         Ok(AdapterObserveOutput {
+                            remote: None,
                             encoding: FrameEncoding::Png,
                             width: 1000,
                             height: 800,
@@ -7359,7 +7363,7 @@ async fn v2_h1_ipc_key_edges_span_drag_and_release_on_control_eof() {
     assert_eq!(receiver.held_keys(), ["Control"]);
     let drag = ActionStep::Drag {
         start_x: 200.0, start_y: 250.0, end_x: 600.0, end_y: 750.0,
-        button: MouseButton::Left, duration_ms: None,
+        button: MouseButton::Left, duration_ms: None, steps: None,
     };
     assert_eq!(send("drag", drag).await.completed_steps, 1);
     assert_eq!(receiver.held_keys(), ["Control"]);

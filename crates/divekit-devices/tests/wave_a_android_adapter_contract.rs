@@ -264,6 +264,7 @@ async fn raw_touch_mode_uses_scrcpy_raw_profile_and_never_forces_adb() {
                     end_y: 800.0,
                     button: divekit_contract::MouseButton::Left,
                     duration_ms: Some(40),
+                    steps: None,
                 },
             ],
             CancellationToken::new(),

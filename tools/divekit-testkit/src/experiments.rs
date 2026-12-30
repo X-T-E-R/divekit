@@ -1453,8 +1453,8 @@ async fn exp2_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
     let Ok(first_resolved) = &first else {
         return Ok(json!({
             "saved_ref": {
-                "window_hwnd": format!("{:#x}", saved.window_hwnd),
-                "pid": saved.pid,
+                "window_hwnd": format!("{:#x}", saved.window.win32_hwnd().map_err(|err| err.to_string())?),
+                "pid": saved.window.pid,
                 "role": saved.role,
                 "name": saved.name,
                 "automation_id": saved.automation_id,
@@ -1627,8 +1627,8 @@ async fn exp2_body(builder: &mut ExperimentReportBuilder, root: &Path) -> Result
 
     Ok(json!({
         "saved_ref": {
-            "window_hwnd": format!("{:#x}", saved.window_hwnd),
-            "pid": saved.pid,
+            "window_hwnd": format!("{:#x}", saved.window.win32_hwnd().map_err(|err| err.to_string())?),
+            "pid": saved.window.pid,
             "element_handle": saved.element_handle,
             "role": saved.role,
             "name": saved.name,

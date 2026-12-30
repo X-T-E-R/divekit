@@ -1013,6 +1013,7 @@ impl DeviceAdapter for UuRemoteDeviceAdapter {
                 self.obs_seq.fetch_add(1, Ordering::Relaxed) + 1
             };
             Ok(AdapterObserveOutput {
+                remote: None,
                 observation_id: seq,
                 source_seq: seq,
                 captured_at_ms: now_unix_ms(),
@@ -1054,7 +1055,7 @@ impl DeviceAdapter for UuRemoteDeviceAdapter {
                 let keys = match step {
                     ActionStep::Key { keys } | ActionStep::Click { modifiers: keys, .. } => keys.as_slice(),
                     ActionStep::KeyDown { key } | ActionStep::KeyUp { key } => std::slice::from_ref(key),
-                    ActionStep::Drag { .. }
+                    ActionStep::Drag { steps: None, .. }
                     | ActionStep::Move { .. }
                     | ActionStep::MouseDown { .. }
                     | ActionStep::MouseUp { .. }
@@ -1259,6 +1260,7 @@ impl DeviceAdapter for UuRemoteDeviceAdapter {
                         end_y,
                         button,
                         duration_ms,
+                        steps: None,
                     } => {
                         let (sx, sy) = (*start_x as i32, *start_y as i32);
                         let (ex, ey) = (*end_x as i32, *end_y as i32);
@@ -1848,6 +1850,7 @@ mod r3_uu_closure_tests {
                     end_y: 500.0,
                     button: MouseButton::Left,
                     duration_ms: Some(60),
+                    steps: None,
                 }],
                 CancellationToken::new(),
             )

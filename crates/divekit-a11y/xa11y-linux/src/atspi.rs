@@ -3380,6 +3380,10 @@ impl Provider for LinuxProvider {
         xa11y_core::Capabilities::current()
     }
 
+    fn native_window(&self, element: &ElementData) -> Result<xa11y_core::provider::NativeWindow> {
+        self.window_manager.native_window(element)
+    }
+
     fn identity(&self, element: &ElementData) -> Result<xa11y_core::NodeIdentity> {
         let aref = self.get_cached(element.handle)?;
         // A unique bus name is never reused within one bus lifetime, and the

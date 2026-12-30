@@ -2331,6 +2331,7 @@ mod tests {
         let solid_rgba: Vec<u8> = (0..(w * h)).flat_map(|_| [20u8, 30u8, 40u8, 255u8]).collect();
         let raw_frame = ObservedFrame {
             frame_ref: FrameRef {
+                remote: None,
                 binding: Binding {
                     runtime_instance: Uuid::new_v4(),
                     key: "local:primary".to_owned(),

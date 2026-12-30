@@ -390,16 +390,26 @@ impl<'a> Win32UiaBridge<'a> {
 
 impl SavedRefResolver for Win32UiaBridge<'_> {
     fn resolve_strict(&self, entry: &SavedRef) -> Result<(ElementData, NodeIdentity), ResolveError> {
+        let hwnd = entry.window.win32_hwnd()?;
         let Some(handle) = entry.element_handle else {
             return Err(ResolveError::StaleRef(format!(
                 "saved ref on window {:#x} carries no provider handle",
-                entry.window_hwnd
+                hwnd
             )));
         };
         let mut probe = ElementData::for_role(entry.role);
         probe.handle = handle;
-        probe.pid = Some(entry.pid);
+        probe.pid = Some(entry.window.pid);
         probe.name = entry.name.clone();
+        let host = self
+            .0
+            .host_window_handle(&probe)
+            .map_err(map_provider_error_for_resolve)?;
+        if !host.is_some_and(|host| hwnd_belongs_to_target(host, entry.window.pid, hwnd)) {
+            return Err(ResolveError::StaleRef(
+                "retained object changed windows".into(),
+            ));
+        }
         match self.0.resolve_cached_element_alive(&probe) {
             Ok(identity) => Ok((probe, identity)),
             Err(error) => Err(map_provider_error_for_resolve(error)),
@@ -408,9 +418,10 @@ impl SavedRefResolver for Win32UiaBridge<'_> {
 
     fn enumerate_window_elements(
         &self,
-        window_hwnd: isize,
-        pid: u32,
+        window: &crate::WindowKey,
     ) -> Result<Vec<(ElementData, NodeIdentity)>, ResolveError> {
+        let window_hwnd = window.win32_hwnd()?;
+        let pid = window.pid;
         let root = self
             .0
             .window_root_element(window_hwnd)

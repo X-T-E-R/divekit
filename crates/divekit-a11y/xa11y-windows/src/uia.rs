@@ -5775,6 +5775,13 @@ impl Provider for WindowsProvider {
         xa11y_core::Capabilities::current()
     }
 
+    fn native_window(&self, element: &ElementData) -> Result<xa11y_core::provider::NativeWindow> {
+        let hwnd = self.native_window_handle(element)?.ok_or_else(|| {
+            Error::stale(xa11y_core::StaleReason::Removed, "window has no live HWND")
+        })?;
+        Ok(xa11y_core::provider::NativeWindow::Win32 { hwnd })
+    }
+
     fn identity(&self, element: &ElementData) -> Result<xa11y_core::NodeIdentity> {
         self.resolve_cached_element_alive(element)
     }

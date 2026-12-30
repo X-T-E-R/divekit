@@ -248,6 +248,23 @@ pub trait DeviceAdapter: Send + Sync {
     /// commit: store the ID only, without I/O or calling back into the runtime.
     fn commit_writer(&self, _target_key: &str, _observation_id: Option<u64>) {}
 
+    /// Execute an original envelope only when the negotiated remote kernel owns
+    /// projection and settlement. Never replay an unconfirmed batch as legacy steps.
+    fn execute_batch<'a>(
+        &'a self,
+        _batch: divekit_core::execution::Dispatch<'a>,
+    ) -> BoxFuture<
+        'a,
+        Result<(crate::ActionReceipt, Option<AdapterObserveOutput>), AdapterStepOutcome>,
+    > {
+        Box::pin(async {
+            Err(AdapterStepOutcome::rejected(
+                "unsupported_step",
+                "remote batch not available",
+            ))
+        })
+    }
+
     /// Execute ordered micro-action steps on `target_key`.
     ///
     /// Implementations MUST check `cancel` and `write_fence` atomically at each
@@ -1340,6 +1357,7 @@ mod local_desktop {
                         };
                         let source_seq = self.source_seq.fetch_add(1, Ordering::AcqRel) + 1;
                         return Ok(AdapterObserveOutput {
+                            remote: None,
                             observation_id: 0,
                             source_seq,
                             captured_at_ms: now_unix_ms(),
@@ -1451,6 +1469,7 @@ mod local_desktop {
                 let active_window_title = obs.active_window.map(|w| w.title);
 
                 Ok(AdapterObserveOutput {
+                    remote: None,
                     observation_id: if options.passive {
                         0
                     } else {

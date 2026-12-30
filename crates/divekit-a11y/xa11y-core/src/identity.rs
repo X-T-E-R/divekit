@@ -95,6 +95,11 @@ impl NodeIdentity {
         self.backend
     }
 
+    /// Opaque process identity supplied by the backend, scoped to its session.
+    pub fn process_key(&self) -> &str {
+        &self.process
+    }
+
     /// A hash consistent with `==`, for binding `__hash__` implementations.
     pub fn hash_u64(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();

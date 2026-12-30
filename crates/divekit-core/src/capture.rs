@@ -104,6 +104,7 @@ impl CaptureHistory {
             self.source_seq = output.source_seq;
         }
         let frame_ref = FrameRef {
+            remote: output.remote.take(),
             binding,
             observation_id: if options.passive {
                 0

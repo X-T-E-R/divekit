@@ -95,6 +95,7 @@ impl Host for Receiver {
         let bytes: Arc<[u8]> = vec![id as u8; (width * height * 4) as usize].into();
         self.pixels.lock().push(bytes.clone());
         Ok(AdapterObserveOutput {
+            remote: None,
             observation_id: if opts.passive { 0 } else { id },
             source_seq: if self.stale.load(Ordering::SeqCst) {
                 1
@@ -116,7 +117,7 @@ impl Host for Receiver {
     fn preflight(&self, steps: &[ActionStep]) -> Result<(), DeviceError> {
         if steps
             .iter()
-            .any(|s| !matches!(s, ActionStep::Move { .. } | ActionStep::KeyDown { .. }) && s.ref_id().is_none())
+            .any(|s| !matches!(s, ActionStep::Move { .. } | ActionStep::KeyDown { .. } | ActionStep::Drag { .. } | ActionStep::Scroll { .. }) && s.ref_id().is_none())
         {
             return Err(DeviceError::UnsupportedCapability {
                 capability: "unsupported native step".into(),
@@ -449,6 +450,93 @@ async fn split_failed_release_quarantines_until_host_confirms() {
         1
     );
     assert_eq!(host.writes.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn fusion_scroll_and_drag_keep_wire_intent_through_dispatch_and_dedup() {
+    use serde_json::{from_value, json, to_value};
+    let host = Receiver::new();
+    let session = host.attach("a", Arc::default());
+    let run = |id, mode, value| {
+        session.act_target(
+            Action::new_direct(id, mode, vec![from_value(value).unwrap()]),
+            cancel(),
+        )
+    };
+    let scroll = json!({"kind":"scroll", "delta_x":0., "delta_y":-7.});
+    let current: ActionStep = from_value(scroll.clone()).unwrap();
+    assert_eq!(to_value(&current).unwrap(), scroll);
+    assert_eq!(
+        run("here", CoordinateMode::ImagePixels, scroll.clone())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    assert_eq!(
+        run("delta", CoordinateMode::TargetPixels, scroll)
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    let point = json!({"kind":"scroll", "deltaY":-7., "x":0., "y":0.});
+    assert!(matches!(
+        run("delta", CoordinateMode::TargetPixels, point.clone()).await,
+        Err(DeviceError::CallIdPayloadMismatch { .. })
+    ));
+    assert_eq!(
+        run("there", CoordinateMode::TargetPixels, point)
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    let half = json!({"kind":"scroll", "deltaY":3., "y":0.});
+    assert_eq!(
+        run("half", CoordinateMode::TargetPixels, half)
+            .await
+            .unwrap()
+            .0
+            .error_code
+            .as_deref(),
+        Some("invalid_input")
+    );
+    let mut drag = json!({"kind":"drag", "start_x":1., "start_y":2., "end_x":8., "end_y":7., "button":"left", "duration_ms":null});
+    assert_eq!(
+        to_value(from_value::<ActionStep>(drag.clone()).unwrap()).unwrap(),
+        drag
+    );
+    drag["steps"] = json!(37);
+    assert_eq!(
+        run("drag", CoordinateMode::TargetPixels, drag.clone())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    assert!(
+        run("drag", CoordinateMode::TargetPixels, drag.clone())
+            .await
+            .unwrap()
+            .0
+            .deduplicated
+    );
+    drag["steps"] = json!(36);
+    assert!(matches!(
+        run("drag", CoordinateMode::TargetPixels, drag).await,
+        Err(DeviceError::CallIdPayloadMismatch { .. })
+    ));
+    let writes = host.writes.lock();
+    assert_eq!(writes.len(), 4);
+    assert_eq!(writes[0], current);
+    assert_eq!(to_value(&writes[2]).unwrap()["x"], 0.);
+    assert_eq!(to_value(&writes[3]).unwrap()["steps"], 37);
+    assert!(host.pixels.lock().is_empty());
 }
 
 #[test]

@@ -1,11 +1,8 @@
 use super::*;
 use core_graphics::event::{CGEventTap, CGEventTapOptions, CGEventTapPlacement, CallbackResult};
-use std::{cell::Cell, ffi::c_void, sync::OnceLock, time::Duration};
+use std::{cell::Cell, sync::OnceLock, time::Duration};
 
-unsafe extern "C" {
-    static kCFRunLoopDefaultMode: *const c_void;
-    fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, once: u8) -> i32;
-}
+use crate::input_monitor::platform::{CFRunLoopRunInMode, kCFRunLoopDefaultMode, tap_events};
 
 const MIN_TAP_LIFETIME: Duration = Duration::from_millis(250);
 static HOVER_WAKE_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -51,14 +48,10 @@ fn reported_key(code: u16, flags: Flags) -> String {
 }
 
 fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEvent> {
-    use Event::*;
-    let source = if event.get_integer_value_field(Field::EVENT_SOURCE_USER_DATA) == marker() {
-        InputSource::Synthetic
-    } else {
-        InputSource::Physical
-    };
-    let kind = match kind {
-        MouseMoved | LeftMouseDragged | RightMouseDragged | OtherMouseDragged => {
+    crate::input_monitor::platform::classify(
+        event,
+        kind,
+        || {
             let loc = event.location();
             let wake_hover = HUD.lock().unwrap_or_else(|e| e.into_inner()).visible.is_some_and(|h| {
                 h.pill_surface.is_some_and(|s| s.contains(&loc))
@@ -67,67 +60,24 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
             if wake_hover {
                 invoke_hover_wake();
             }
-            let scale = screens
+            screens
                 .iter()
                 .find(|s| s.points.contains(&loc))
-                .map_or(1., |s| s.scale);
-            InputKind::Motion {
-                dx: event.get_integer_value_field(Field::MOUSE_EVENT_DELTA_X) as f64 * scale,
-                dy: event.get_integer_value_field(Field::MOUSE_EVENT_DELTA_Y) as f64 * scale,
-            }
-        }
-        LeftMouseDown | LeftMouseUp | RightMouseDown | RightMouseUp | OtherMouseDown
-        | OtherMouseUp => {
-            let button = match kind {
-                LeftMouseDown | LeftMouseUp => MouseButton::Left,
-                RightMouseDown | RightMouseUp => MouseButton::Right,
-                _ => MouseButton::Middle,
-            };
+                .map_or(1., |s| s.scale)
+        },
+        || {
             let target = event.get_integer_value_field(
                 Field::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
             );
-            let on_overlay = HUD.lock().unwrap_or_else(|e| e.into_inner()).visible.is_some_and(|h| {
+            HUD.lock().unwrap_or_else(|e| e.into_inner()).visible.is_some_and(|h| {
                 let inside = target == 0
                     && [h.pill, h.panel]
                         .into_iter()
                         .flatten()
                         .any(|p| p.contains(&event.location()));
                 filter::on_overlay(h.ids, target, inside)
-            });
-            InputKind::Button {
-                button,
-                pressed: matches!(kind, LeftMouseDown | RightMouseDown | OtherMouseDown),
-                on_overlay,
-            }
-        }
-        ScrollWheel => InputKind::Scroll {
-            delta: event.get_integer_value_field(Field::SCROLL_WHEEL_EVENT_DELTA_AXIS_1) as i32,
-        },
-        KeyDown | KeyUp | FlagsChanged => {
-            let code = event.get_integer_value_field(Field::KEYBOARD_EVENT_KEYCODE) as u16;
-            if code == KeyCode::ESCAPE
-                && matches!(kind, KeyDown)
-                && event.get_integer_value_field(Field::KEYBOARD_EVENT_AUTOREPEAT) != 0
-            {
-                return None;
-            }
-            let flags = event.get_flags();
-            let pressed = matches!(kind, KeyDown)
-                || (matches!(kind, FlagsChanged) && flags.intersects(modifier(code)));
-            // A held shortcut repeats, but it was pressed only once.
-            let repeat = matches!(kind, KeyDown)
-                && event.get_integer_value_field(Field::KEYBOARD_EVENT_AUTOREPEAT) != 0;
-            let key = if repeat { UNNAMED_KEY.into() } else { reported_key(code, flags) };
-            InputKind::Key { key, pressed }
-        }
-        _ => return None,
-    };
-    Some(InputEvent {
-        server_time_ms: None,
-        at: Instant::now(),
-        kind,
-        source,
-    })
+            })
+        }, reported_key)
 }
 
 pub(super) fn events(
@@ -152,22 +102,7 @@ pub(super) fn events(
                     Tap::AnnotatedSession,
                     CGEventTapPlacement::HeadInsertEventTap,
                     CGEventTapOptions::ListenOnly,
-                    vec![
-                        MouseMoved,
-                        LeftMouseDragged,
-                        RightMouseDragged,
-                        OtherMouseDragged,
-                        LeftMouseDown,
-                        LeftMouseUp,
-                        RightMouseDown,
-                        RightMouseUp,
-                        OtherMouseDown,
-                        OtherMouseUp,
-                        ScrollWheel,
-                        KeyDown,
-                        KeyUp,
-                        FlagsChanged,
-                    ],
+                    tap_events(),
                     |_, kind, event| {
                         if matches!(kind, TapDisabledByTimeout | TapDisabledByUserInput) {
                             disabled.set(true);

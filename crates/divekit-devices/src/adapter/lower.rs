@@ -106,6 +106,7 @@ pub(super) fn lower_step(
             end_y,
             button,
             duration_ms,
+            steps: None,
         } => {
             let from = point(*start_x, *start_y)?;
             let to = point(*end_x, *end_y)?;
@@ -153,8 +154,8 @@ pub(super) fn lower_step(
             }
         }
         ActionStep::Scroll {
-            x,
-            y,
+            x: Some(x),
+            y: Some(y),
             delta_x,
             delta_y,
         } => {

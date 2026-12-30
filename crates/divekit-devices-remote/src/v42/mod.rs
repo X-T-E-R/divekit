@@ -18,6 +18,7 @@
 
 pub mod cli;
 pub mod control;
+pub mod cua;
 pub mod stream;
 
 pub use cli::{

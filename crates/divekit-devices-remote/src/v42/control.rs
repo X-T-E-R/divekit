@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use super::cua;
 use divekit_contract::InputDomain;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -74,6 +75,7 @@ fn is_side_effect_op(op: &str) -> bool {
     matches!(
         op,
         "act"
+            | "handoff"
             | "move"
             | "click"
             | "drag"
@@ -608,6 +610,7 @@ impl SecretRegistry {
 enum PendingReply {
     WireOk(Value),
     WireErr(WireError),
+    Malformed,
     /// Session ended (EOF / `bye` / local disconnect) before an explicit reply
     /// arrived for this request id.
     Terminated { code: String, message: String },
@@ -651,6 +654,7 @@ impl V42NativeTarget {
 struct PendingCommand {
     tx: oneshot::Sender<PendingReply>,
     reports_target: bool,
+    cua: bool,
 }
 
 struct ControlShared {
@@ -1022,27 +1026,78 @@ impl V42ControlSession {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, RemoteDriverError> {
-        let clean = if matches!(op, "observe" | "act") {
+        self.command_checked(
+            op,
+            params,
+            timeout,
+            || Ok(()),
+            |req, data| {
+                cua::validate(op, req, &data)?;
+                Ok(data)
+            },
+        )
+        .await
+    }
+
+    /// Reports the current handshake only; a later request rechecks every field.
+    pub async fn negotiated(&self, op: &str, required: &[&str]) -> bool {
+        let state = self.shared.lock().await;
+        state
+            .last_status
+            .as_ref()
+            .and_then(|s| s["control_ops"][op].as_array())
+            .is_some_and(|keys| {
+                required
+                    .iter()
+                    .all(|name| keys.iter().any(|key| key == name))
+            })
+    }
+
+    /// Run the host's lease check after waiting for the serialized writer.
+    pub async fn cua_act(
+        &self,
+        params: Value,
+        authorize: impl FnOnce() -> Result<(), RemoteDriverError>,
+    ) -> Result<cua::Receipt, RemoteDriverError> {
+        self.command_checked(
+            "act",
+            params,
+            Some(Duration::ZERO),
+            authorize,
+            |req, data| cua::Receipt::parse(req, &data),
+        )
+        .await
+    }
+
+    pub async fn cua_observe(&self, params: Value) -> Result<cua::Observation, RemoteDriverError> {
+        self.command_checked(
+            "observe",
+            params,
+            Some(Duration::ZERO),
+            || Ok(()),
+            |req, data| cua::Observation::parse(req, &data),
+        )
+        .await
+    }
+
+    async fn command_checked<T>(
+        &self,
+        op: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        authorize: impl FnOnce() -> Result<(), RemoteDriverError>,
+        decode: impl FnOnce(&Map<String, Value>, Value) -> Result<T, String>,
+    ) -> Result<T, RemoteDriverError> {
+        let mut clean = if cua::fields(op).is_some() {
             let Value::Object(mut fields) = params else {
                 return Err(RemoteDriverError::InvalidArguments(
                     "expected an object".into(),
                 ));
             };
-            let state = self.shared.lock().await;
-            let supported = state
-                .last_status
-                .as_ref()
-                .and_then(|s| s.get("control_ops"))
-                .and_then(|ops| ops.get(op))
-                .and_then(Value::as_array)
-                .ok_or_else(|| RemoteDriverError::Unsupported(format!("{op} not negotiated")))?;
-            for name in fields.keys() {
-                if matches!(name.as_str(), "id" | "op") || !supported.iter().any(|key| key == name)
-                {
-                    return Err(RemoteDriverError::Unsupported(format!(
-                        "{op}.{name} not negotiated"
-                    )));
-                }
+            if fields.contains_key("op") || fields.contains_key("id") {
+                return Err(RemoteDriverError::Unsupported(
+                    "reserved control field".into(),
+                ));
             }
             fields.insert("op".into(), Value::String(op.into()));
             fields
@@ -1054,38 +1109,41 @@ impl V42ControlSession {
                 .then(|| Duration::from_millis(self.default_timeout_ms)),
             explicit => explicit,
         };
-        self.execute_command(op, clean, deadline).await
+        let data = self
+            .execute_command(op, &mut clean, deadline, authorize)
+            .await?;
+        decode(&clean, data).map_err(|err| {
+            let reason = self.redact_text(&format!("invalid {op} reply: {err}"));
+            if is_side_effect_op(op) {
+                RemoteDriverError::UnknownDelivery {
+                    reason,
+                    completed_steps: 0,
+                    replay_suppressed: true,
+                }
+            } else {
+                RemoteDriverError::Protocol(reason)
+            }
+        })
     }
 
     async fn execute_command(
         &self,
         op: &str,
-        mut clean: Map<String, Value>,
+        clean: &mut Map<String, Value>,
         timeout: Option<Duration>,
+        authorize: impl FnOnce() -> Result<(), RemoteDriverError>,
     ) -> Result<Value, RemoteDriverError> {
         let side_effect = is_side_effect_op(op);
-        {
-            let state = self.shared.lock().await;
-            if let Some(reason) = state.closed_reason.as_deref() {
-                return Err(RemoteDriverError::TargetStopped {
-                    target_id: self.target_id.clone(),
-                    reason: self.redact_text(reason),
-                });
-            }
-        }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        clean.insert("id".to_owned(), Value::from(id));
         if op == "unlock"
             && let Some(password) = clean.get("password").and_then(Value::as_str)
         {
             // Register BEFORE writing so any stderr echo or reply is redacted.
             self.register_secret(password);
         }
-        let mut line = serde_json::to_string(&Value::Object(clean)).map_err(|err| {
-            RemoteDriverError::Protocol(format!("failed to serialize desktop control op: {err}"))
-        })?;
-        line.push('\n');
         let (tx, rx) = oneshot::channel();
+        let mut writer = self.writer.lock().await;
+        let id;
+        let mut line;
         {
             let mut state = self.shared.lock().await;
             if let Some(reason) = state.closed_reason.as_deref() {
@@ -1094,14 +1152,42 @@ impl V42ControlSession {
                     reason: self.redact_text(reason),
                 });
             }
+            if let Some(known) = cua::fields(op) {
+                let status = state.last_status.as_ref();
+                let supported = status
+                    .and_then(|s| s["control_ops"][op].as_array())
+                    .ok_or_else(|| {
+                        RemoteDriverError::Unsupported(format!("{op} not negotiated"))
+                    })?;
+                for key in clean.keys().filter(|k| !matches!(k.as_str(), "id" | "op")) {
+                    if !known.contains(&key.as_str()) || !supported.iter().any(|k| k == key) {
+                        return Err(RemoteDriverError::Unsupported(format!(
+                            "{op}.{key} not negotiated"
+                        )));
+                    }
+                }
+                if op == "act" && status.is_some_and(|s| s["control"] == false) {
+                    return Err(RemoteDriverError::NotDispatched {
+                        reason: "remote control disabled".into(),
+                    });
+                }
+            }
+            id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+            clean.insert("id".into(), Value::from(id));
+            line = serde_json::to_string(clean).map_err(|err| {
+                RemoteDriverError::Protocol(format!(
+                    "failed to serialize desktop control op: {err}"
+                ))
+            })?;
+            line.push('\n');
+            authorize()?;
             let reports_target = matches!(op, "status" | "screenshot" | "select_display" | "select_window");
-            state.pending.insert(id, PendingCommand { tx, reports_target });
+            state.pending.insert(id, PendingCommand { tx, reports_target, cua: cua::fields(op).is_some() });
         }
         let bytes = line.as_bytes();
         let mut written = 0usize;
         let mut write_error: Option<std::io::Error> = None;
         {
-            let mut writer = self.writer.lock().await;
             while written < bytes.len() {
                 match writer.write(&bytes[written..]).await {
                     Ok(0) => {
@@ -1124,6 +1210,7 @@ impl V42ControlSession {
                 write_error = Some(err);
             }
         }
+        drop(writer);
         if let Some(err) = write_error {
             {
                 let mut state = self.shared.lock().await;
@@ -1171,14 +1258,15 @@ impl V42ControlSession {
         };
         let redact = |text: &str| self.redact_text(text);
         match reply {
-            Ok(PendingReply::WireOk(data)) if op == "act" && !data.is_object() => {
-                Err(RemoteDriverError::UnknownDelivery {
-                    reason: "act reply missing a structured receipt".into(),
-                    completed_steps: 0,
-                    replay_suppressed: true,
-                })
-            }
             Ok(PendingReply::WireOk(data)) => Ok(data),
+            Ok(PendingReply::Malformed) if side_effect => Err(RemoteDriverError::UnknownDelivery {
+                reason: format!("malformed V42 {op} acknowledgement"),
+                completed_steps: 0,
+                replay_suppressed: true,
+            }),
+            Ok(PendingReply::Malformed) => Err(RemoteDriverError::Protocol(format!(
+                "malformed V42 {op} acknowledgement"
+            ))),
             Ok(PendingReply::WireErr(wire)) => {
                 if side_effect && is_post_write_uncertain_session_error(&wire) {
                     let reason = self.redact_text(&format!(
@@ -1482,8 +1570,19 @@ async fn control_reader_loop<R>(
                 }
                 if let Some(id) = msg.get("id").and_then(Value::as_u64) {
                     let mut state = shared.lock().await;
-                    if let Some(PendingCommand { tx, reports_target }) = state.pending.remove(&id) {
-                        if msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if let Some(PendingCommand {
+                        tx,
+                        reports_target,
+                        cua,
+                    }) = state.pending.remove(&id)
+                    {
+                        if cua
+                            && (!msg["ok"].is_boolean()
+                                || (msg["ok"] == false
+                                    && cua::CuaError::deserialize(&msg["error"]).is_err()))
+                        {
+                            let _ = tx.send(PendingReply::Malformed);
+                        } else if msg.get("ok").and_then(Value::as_bool) == Some(true) {
                             let mut msg = msg;
                             let data = msg["data"].take();
                             if reports_target && let Some(status) = state.last_status.as_mut() {

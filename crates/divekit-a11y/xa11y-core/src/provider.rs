@@ -6,6 +6,16 @@ use crate::shell::ShellSurfaceKind;
 use crate::table::HeaderKind;
 use crate::text_api::{TextRange, TextRun, TextUnit};
 
+/// Native window IDs are opaque; never reinterpret a compositor UUID as an HWND.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "platform", rename_all = "snake_case")]
+pub enum NativeWindow {
+    Win32 { hwnd: isize },
+    MacOs { cg_window_id: u32 },
+    X11 { xid: u32 },
+    Wayland { wayland_id: String },
+}
+
 /// The default for capability methods a provider has not implemented.
 fn unsupported(method: &str) -> Error {
     Error::Unsupported {
@@ -696,6 +706,11 @@ pub trait Provider: Send + Sync {
         Err(unsupported("capabilities"))
     }
 
+    /// Re-read the native identity of this top-level, never just its PID.
+    fn native_window(&self, _element: &ElementData) -> Result<NativeWindow> {
+        Err(unsupported("native_window"))
+    }
+
     /// The platform identity of `element`'s node, for equality (see
     /// [`crate::identity`]). Read from the provider's handle table, without a
     /// round trip where the platform allows. A handle the table no longer
@@ -972,6 +987,9 @@ impl<T: Provider + ?Sized> Provider for &T {
     }
     fn capabilities(&self) -> Result<crate::Capabilities> {
         (**self).capabilities()
+    }
+    fn native_window(&self, e: &ElementData) -> Result<NativeWindow> {
+        (**self).native_window(e)
     }
     fn identity(&self, e: &ElementData) -> Result<crate::identity::NodeIdentity> {
         (**self).identity(e)

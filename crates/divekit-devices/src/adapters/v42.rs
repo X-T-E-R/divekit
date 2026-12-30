@@ -36,6 +36,8 @@ use crate::stream::{
     media_flags,
 };
 
+mod cua;
+
 /// Configurable runtime budgets for [`V42DeviceAdapter`].
 #[derive(Clone, Debug)]
 pub struct V42AdapterConfig {
@@ -338,6 +340,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                                 );
                             } else if geom.is_some() {
                                 usable.push("act".to_owned());
+                                cua::advertise(&live.session, &mut usable).await;
                             }
                             (
                                 TargetPresence::Online,
@@ -397,12 +400,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                         reason: None,
                     },
                     caps: CapabilityState {
-                        supported: vec![
-                            "connect".to_owned(),
-                            "observe".to_owned(),
-                            "act".to_owned(),
-                            "stream".to_owned(),
-                        ],
+                        supported: cua::supported(&usable, true),
                         usable,
                         blocked_by: blocked,
                     },
@@ -522,6 +520,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                 blocked_by.insert("act".to_owned(), "remote_control_disabled".to_owned());
             } else {
                 usable_caps.push("act".to_owned());
+                cua::advertise(&session, &mut usable_caps).await;
             }
 
             let Some(target) = session.native_target().await else {
@@ -545,11 +544,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                 live_ref: Some(computer_id),
                 transport: "v42-cli".to_owned(),
                 geometry: Some(Self::geometry(target)),
-                supported_caps: vec![
-                    "observe".to_owned(),
-                    "act".to_owned(),
-                    "stream".to_owned(),
-                ],
+                supported_caps: cua::supported(&usable_caps, false),
                 usable_caps,
                 blocked_by,
             })
@@ -598,6 +593,9 @@ impl DeviceAdapter for V42DeviceAdapter {
                 return Err(DeviceError::AdapterFailure {
                     message: format!("V42 session '{key}' is closed"),
                 });
+            }
+            if live.session.negotiated("observe", &[]).await {
+                return self.observe_cua(&live.session, &opts, cancel).await;
             }
             let val = tokio::select! {
                 biased;
@@ -666,6 +664,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                 self.obs_seq.fetch_add(1, Ordering::Relaxed) + 1
             };
             Ok(AdapterObserveOutput {
+                remote: None,
                 observation_id: obs_id,
                 source_seq: obs_id,
                 captured_at_ms: now_unix_ms(),
@@ -818,6 +817,16 @@ impl DeviceAdapter for V42DeviceAdapter {
         true
     }
 
+    fn execute_batch<'a>(
+        &'a self,
+        batch: divekit_core::execution::Dispatch<'a>,
+    ) -> BoxFuture<
+        'a,
+        Result<(crate::ActionReceipt, Option<AdapterObserveOutput>), AdapterStepOutcome>,
+    > {
+        Box::pin(self.execute_cua(batch))
+    }
+
     fn execute_steps(
         &self,
         target_key: &str,
@@ -871,6 +880,26 @@ impl DeviceAdapter for V42DeviceAdapter {
                 };
             }
 
+            if session.negotiated("act", &[]).await {
+                return AdapterStepOutcome::rejected(
+                    "unsupported_step",
+                    "negotiated V42 batches require an action envelope",
+                );
+            }
+            if steps_vec.iter().any(|s| {
+                matches!(
+                    s,
+                    ActionStep::Drag {
+                        duration_ms: Some(_),
+                        ..
+                    }
+                )
+            }) {
+                return AdapterStepOutcome::rejected(
+                    "unsupported_step",
+                    "legacy V42 drag has no duration field",
+                );
+            }
             let mut completed = 0usize;
             for step in &steps_vec {
                 if cancel.is_cancelled() {
@@ -949,6 +978,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                         end_x,
                         end_y,
                         button,
+                        steps,
                         ..
                     } => {
                         tokio::select! {
@@ -960,7 +990,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                                 *end_x,
                                 *end_y,
                                 Self::map_button(*button),
-                                default_drag_steps,
+                                steps.unwrap_or(default_drag_steps),
                             ) => r,
                         }
                     }
@@ -976,7 +1006,7 @@ impl DeviceAdapter for V42DeviceAdapter {
                             r = session.scroll(
                                 delta_x.round() as i32,
                                 delta_y.round() as i32,
-                                Some((*x, *y)),
+                                x.zip(*y),
                             ) => r,
                         }
                     }
@@ -1641,6 +1671,114 @@ exit 2
     }
 
     #[tokio::test]
+    async fn fusion_v42_routes_refs_and_original_coordinates_only_as_one_negotiated_batch() {
+        let (_dir, adapter) = local_cli();
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client);
+        let status = json!({"event":"status","control":true,"display":{"id":1,"width":512,"height":288},
+            "control_ops":{"act":["steps","call_id","coord_mode","shot_id","context_id","target_generation","observe_after"],
+                "observe":["format","include_image","register_shot","include_a11y"]}});
+        peer.write_all(format!("{status}\n").as_bytes())
+            .await
+            .unwrap();
+        let session = Arc::new(
+            V42ControlSession::from_stdio("a", KEY, read, write)
+                .await
+                .unwrap(),
+        );
+        adapter.attach_session_for_test(KEY, "a", session);
+        let rt = DeviceRuntime::new_in_memory();
+        rt.register_adapter(adapter);
+        rt.refresh_all(CancellationToken::new()).await;
+        let peer = tokio::spawn(async move {
+            let mut peer = BufReader::new(peer);
+            let control = json!({"owner_kind":"agent", "epoch":9,"manual_lock":false,"active_gesture":false,"soft_yield_remaining_ms":0,"soft_yield_window_ms":0,"physical_watch_active":true,"emergency_cooldown_remaining_ms":0});
+            for id in 1..=4 {
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["id"], id);
+                let data = if id <= 2 {
+                    assert_eq!(req["op"], "observe");
+                    assert_eq!(req["include_a11y"], true);
+                    json!({"shot_id":format!("shot:{id}"), "context_id":"ctx", "target_generation":54321,"geometry_rev":44,"captured_at_ms":1234,
+                        "geometry":{"kind":"display","display_id":1,"origin_x":-512,"origin_y":0,"width":512,"height":288,"scale_percent":100,"rotation_deg":0,"occluded":false,"delivered_width":256,"delivered_height":144},
+                        "format":"png","image_base64":shot()["png_base64"],"control_state":control,
+                        "a11y":{"nodes":[{"ref_id":"ax:2","role":"button","enabled":true,"focused":false,"evidence":"retained"}],"truncated":false,"coord_space":"target_pixels"}})
+                } else {
+                    assert_eq!(req["op"], "act");
+                    assert_eq!(req["call_id"], if id == 3 { "batch" } else { "partial" });
+                    assert_eq!(req["context_id"], "ctx");
+                    assert_eq!(req["target_generation"], 54321);
+                    assert_eq!(req["shot_id"], "shot:1");
+                    assert_eq!(req["coord_mode"], "image_pixels");
+                    assert_eq!(
+                        req["steps"],
+                        json!([
+                            {"op":"click_ref","ref_id":"ax:2","button":"left","count":1,"modifiers":[]},
+                            {"op":"type_ref","ref_id":"ax:2","text":"字","newline_mode":"shift_enter"},
+                            {"op":"scroll","dx":0,"dy":-7},
+                            {"op":"drag","x1":2.5,"y1":1.,"x2":255.,"y2":143.,"button":"left","steps":37,"duration_ms":80}
+                        ])
+                    );
+                    if id == 3 {
+                        json!({"call_id":"batch","context_id":"ctx","delivery_status":"accepted","completed_steps":4,"total_steps":4,"deduplicated":true,"cleanup_unconfirmed":false,"control_state":control,
+                            "step_results":[{"index":0,"op":"click_ref","delivery_status":"accepted"},{"index":1,"op":"type_ref","delivery_status":"accepted"},{"index":2,"op":"scroll","delivery_status":"accepted"},{"index":3,"op":"drag","delivery_status":"accepted"}]})
+                    } else {
+                        json!({"call_id":"partial","context_id":"ctx","delivery_status":"unknown","completed_steps":1,"total_steps":4,"first_uncertain_step":1,"deduplicated":false,"cleanup_unconfirmed":true,"control_state":control,
+                            "step_results":[{"index":0,"op":"click_ref","delivery_status":"accepted"},{"index":1,"op":"type_ref","delivery_status":"unknown","error":{"code":"disconnected","message":"lost","retryable":false}}]})
+                    }
+                };
+                let reply = json!({"id":id,"ok":true,"data":data});
+                peer.get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let opts = ObserveOptions {
+            include_accessibility: true,
+            ..Default::default()
+        };
+        let shot = rt
+            .observe(KEY, opts.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(shot.frame_ref.captured_at_ms, 1234);
+        assert_eq!(shot.accessibility.nodes[0].node_ref, "ax:2");
+        rt.observe(KEY, opts, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut action = batch(&rt, shot.frame_ref.binding.clone(), "batch", serde_json::from_value(json!([
+            {"kind":"click_ref","ref_id":"ax:2"}, {"kind":"type_ref","ref_id":"ax:2","text":"字"},
+            {"kind":"scroll","deltaY":-7}, {"kind":"drag","startX":2.5,"startY":1,"endX":255,"endY":143,"steps":37,"durationMs":80}
+        ])).unwrap());
+        action.frame_ref = Some(shot.frame_ref);
+        action.coordinate_mode = CoordinateMode::ImagePixels;
+        let receipt = rt
+            .act(action.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt.delivery_status,
+            DeliveryStatus::Accepted,
+            "{receipt:?}"
+        );
+        assert!(receipt.deduplicated);
+        assert_eq!(receipt.completed_steps, 4);
+        action.call_id = "partial".into();
+        let partial = rt.act(action, CancellationToken::new()).await.unwrap();
+        assert_eq!(partial.delivery_status, DeliveryStatus::Unknown);
+        assert_eq!(
+            (partial.completed_steps, partial.first_unknown_step),
+            (1, Some(1))
+        );
+        assert_eq!(partial.error_code.as_deref(), Some("disconnected"));
+        assert!(partial.cleanup_unconfirmed.is_some());
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn split_v42_native_click_drag_scroll_and_modifier_batch() {
         let (_dir, adapter) = local_cli();
         let (_session, wire) = duplex(&adapter, shot()).await;
@@ -1652,6 +1790,19 @@ exit 2
             .await
             .unwrap();
         let binding = frame.frame_ref.binding;
+        let refusal = batch(
+            &rt,
+            binding.clone(),
+            "old-ref",
+            vec![
+                click(vec![]),
+                serde_json::from_value(json!({"kind":"click_ref","ref_id":"opaque"})).unwrap(),
+            ],
+        );
+        let refusal = rt.act(refusal, CancellationToken::new()).await.unwrap();
+        assert_eq!(refusal.delivery_status, DeliveryStatus::NotDispatched);
+        assert_eq!(refusal.error_code.as_deref(), Some("unsupported_step"));
+        assert!(wire.lock().is_empty());
         let bad = batch(
             &rt,
             binding.clone(),
@@ -1676,19 +1827,22 @@ exit 2
                     end_y: 1000.,
                     button: MouseButton::Left,
                     duration_ms: None,
+                    steps: None,
                 },
                 ActionStep::Scroll {
-                    x: 500.,
-                    y: 1000.,
+                    x: Some(500.),
+                    y: Some(1000.),
                     delta_x: 2.,
                     delta_y: -3.,
                 },
+                serde_json::from_value(json!({"kind":"scroll", "delta_y":7})).unwrap(),
+                serde_json::from_value(json!({"kind":"drag", "startX":0, "startY":0, "endX":1000, "endY":1000, "steps":37})).unwrap(),
             ],
         );
         let receipt = rt.act(good, CancellationToken::new()).await.unwrap();
         assert_eq!(receipt.delivery_status, DeliveryStatus::Accepted, "{receipt:?}");
         let wire = wire.lock();
-        assert_eq!(wire.len(), 3);
+        assert_eq!(wire.len(), 5);
         assert_eq!(
             wire[0],
             json!({"id":2,"op":"click","x":256.,"y":144.,"button":"left","count":1})
@@ -1698,6 +1852,11 @@ exit 2
             json!({"id":3,"op":"drag","x1":0.,"y1":0.,"x2":511.,"y2":287.,"button":"left","steps":10})
         );
         assert_eq!(wire[2], json!({"id":4,"op":"scroll","x":256.,"y":287.,"dx":2,"dy":-3}));
+        assert_eq!(wire[3], json!({"id":5,"op":"scroll","dx":0,"dy":7}));
+        assert_eq!(
+            wire[4],
+            json!({"id":6,"op":"drag","x1":0.,"y1":0.,"x2":511.,"y2":287.,"button":"left","steps":37})
+        );
     }
 
     #[tokio::test]

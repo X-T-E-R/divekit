@@ -511,6 +511,7 @@ pub struct ZoomCrop {
 /// virtual desktop) is retained as the sole slot so the current frame stays
 /// available for same-frame crops.
 pub struct SourceFramePool {
+    enabled: bool,
     max_slots: usize,
     max_bytes: usize,
     slots: VecDeque<SourceFrameSlot>,
@@ -529,9 +530,18 @@ impl SourceFramePool {
         Self::default()
     }
 
-    /// Zero disables that limit independently; skip insertion to disable caching.
+    /// Skip all insertions, including digesting and retaining the source buffer.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Zero removes the corresponding limit. Use [`Self::disabled`] for no cache.
     pub fn with_limits(max_slots: usize, max_bytes: usize) -> Self {
         Self {
+            enabled: true,
             max_slots,
             max_bytes,
             slots: VecDeque::new(),
@@ -545,8 +555,7 @@ impl SourceFramePool {
     /// than the pool byte budget is kept as the sole slot until the next frame
     /// replaces it.
     pub fn insert(&mut self, obs: &Observation, scene_revision: u64) -> Result<(), SourceFrameError> {
-        let source_digest = xxh3_128(obs.frame.as_raw());
-        self.insert_prehashed(obs, scene_revision, source_digest)
+        self.insert_with_digest(obs, scene_revision, || xxh3_128(obs.frame.as_raw()))
     }
 
     /// Retain one full-resolution observation using a caller-computed `xxh3_128`
@@ -557,6 +566,18 @@ impl SourceFramePool {
         scene_revision: u64,
         source_digest: u128,
     ) -> Result<(), SourceFrameError> {
+        self.insert_with_digest(obs, scene_revision, || source_digest)
+    }
+
+    fn insert_with_digest(
+        &mut self,
+        obs: &Observation,
+        scene_revision: u64,
+        digest: impl FnOnce() -> u128,
+    ) -> Result<(), SourceFrameError> {
+        if !self.enabled {
+            return Ok(());
+        }
         validate_source_dimensions(&obs.frame, obs.bounds)?;
         if self.is_bound(obs.observation_id) {
             return Err(SourceFrameError::ObservationIdReused(obs.observation_id));
@@ -594,7 +615,7 @@ impl SourceFramePool {
             captured_at: obs.captured_at,
             bounds: obs.bounds,
             frame: Arc::clone(&obs.frame),
-            source_digest,
+            source_digest: digest(),
             monitors: obs.monitors.clone(),
             active_window: obs.active_window.clone(),
         });
@@ -1082,6 +1103,67 @@ pub fn resize_rgba_slice(
     })?;
     RgbaImage::from_raw(dst_w, dst_h, dst_buf)
         .ok_or_else(|| format!("resized buffer size mismatch for {dst_w}x{dst_h}"))
+}
+
+/// Four-byte pixels, in byte order. Alpha is straight; X is ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8,
+    Bgra8,
+    Bgrx8,
+}
+
+/// Borrow a mapped surface. Only the final row may omit its trailing padding.
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedPixels<'a> {
+    pub bytes: &'a [u8],
+    pub size: (u32, u32),
+    /// Pitch in bytes, at least four times the visible width.
+    pub stride: usize,
+    pub format: PixelFormat,
+}
+
+impl BorrowedPixels<'_> {
+    /// `src_roi` is (left, top, width, height) relative to the mapped surface.
+    pub fn resize(
+        self,
+        src_roi: Option<(u32, u32, u32, u32)>,
+        dst: (u32, u32),
+        filter: ResizeFilter,
+    ) -> Result<RgbaImage, String> {
+        // FIR treats each color channel equally. Swap only the output; never
+        // use X as alpha when computing convolution weights.
+        let opaque = self.format == PixelFormat::Bgrx8;
+        let mut out = resize_rgba_strided(
+            self.bytes,
+            self.size,
+            self.stride,
+            src_roi,
+            dst,
+            filter,
+            opaque,
+        )?;
+        if self.format != PixelFormat::Rgba8 {
+            for pixel in out.as_mut().chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+                if opaque {
+                    pixel[3] = 255;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn encode(
+        self,
+        src_roi: Option<(u32, u32, u32, u32)>,
+        dst: (u32, u32),
+        filter: ResizeFilter,
+        format: ImageFormat,
+        quality: Option<u8>,
+    ) -> Result<Vec<u8>, String> {
+        encode_image_view(&self.resize(src_roi, dst, filter)?, format, quality)
+    }
 }
 
 /// Crop/scale a mapped RGBA surface without copying its padding into a packed source.
@@ -2414,6 +2496,86 @@ mod tests {
             pool.get(1),
             Err(SourceFrameError::Evicted { observation_id: 1 })
         ));
+    }
+
+    #[test]
+    fn fusion_pool_disabled_skips_both_insertion_paths() {
+        let bounds = Rect {
+            x: -2,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let mut disabled = SourceFramePool::disabled();
+        let mut unlimited = SourceFramePool::with_limits(0, 0);
+        for id in 1..=18 {
+            let obs = solid_observation(id, bounds, 1);
+            let prior = Arc::strong_count(&obs.frame);
+            disabled.insert(&obs, id).unwrap();
+            disabled.insert_prehashed(&obs, id, 0).unwrap();
+            assert_eq!(Arc::strong_count(&obs.frame), prior);
+            assert!(matches!(
+                disabled.get(id),
+                Err(SourceFrameError::UnknownObservation(_))
+            ));
+            unlimited.insert(&obs, id).unwrap();
+            assert_eq!(Arc::strong_count(&obs.frame), prior + 1);
+        }
+        assert_eq!((disabled.len(), disabled.total_bytes()), (0, 0));
+        assert_eq!((unlimited.len(), unlimited.total_bytes()), (18, 288));
+    }
+
+    #[test]
+    fn fusion_borrowed_roi_formats_are_exact_with_or_without_last_padding() {
+        let rgba = RgbaImage::from_fn(5, 4, |x, y| {
+            Rgba([220 - x as u8 * 19, y as u8 * 17, x as u8 + 2, 255])
+        });
+        let filter = ResizeFilter::FastBilinear;
+        let roi = Some((1, 1, 4, 3));
+        let exact = imageops::crop_imm(&rgba, 1, 1, 4, 3).to_image();
+        let scaled = resize_rgba(&exact, 2, 2, filter).unwrap();
+        for format in [PixelFormat::Rgba8, PixelFormat::Bgra8, PixelFormat::Bgrx8] {
+            for stride in [23, 24] {
+                let mut data = vec![0xaf; stride * 4];
+                for (x, y, pixel) in rgba.enumerate_pixels() {
+                    let i = y as usize * stride + 4 * x as usize;
+                    let [r, g, b, a] = pixel.0;
+                    data[i..i + 4].copy_from_slice(&match format {
+                        PixelFormat::Rgba8 => [r, g, b, a],
+                        PixelFormat::Bgra8 => [b, g, r, a],
+                        PixelFormat::Bgrx8 => [b, g, r, (x * y) as u8],
+                    });
+                }
+                let source = |len| BorrowedPixels {
+                    bytes: &data[..len],
+                    size: (5, 4),
+                    stride,
+                    format,
+                };
+                let required = stride * 3 + 20;
+                for len in [required, data.len()] {
+                    let src = source(len);
+                    assert_eq!(src.resize(roi, (4, 3), filter).unwrap(), exact);
+                    assert_eq!(src.resize(roi, (2, 2), filter).unwrap(), scaled);
+                    let png = src
+                        .encode(roi, (2, 2), filter, ImageFormat::Png, None)
+                        .unwrap();
+                    assert_eq!(decode_rgba_image(&png).unwrap(), scaled);
+                    assert!(src.resize(Some((2, 1, 4, 3)), (2, 2), filter).is_err());
+                }
+                assert!(source(required - 1).resize(roi, (2, 2), filter).is_err());
+            }
+        }
+        let translucent = BorrowedPixels {
+            bytes: &[5, 9, 200, 97],
+            size: (1, 1),
+            stride: 4,
+            format: PixelFormat::Bgra8,
+        };
+        assert_eq!(
+            translucent.resize(None, (1, 1), filter).unwrap().into_raw(),
+            [200, 9, 5, 97]
+        );
     }
 
     #[test]

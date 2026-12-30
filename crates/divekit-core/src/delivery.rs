@@ -73,6 +73,7 @@ impl WriteFence {
 /// Outcome of a single adapter observation.
 #[derive(Clone, Debug)]
 pub struct AdapterObserveOutput {
+    pub remote: Option<crate::RemoteFrame>,
     pub observation_id: u64,
     pub source_seq: u64,
     pub captured_at_ms: u64,

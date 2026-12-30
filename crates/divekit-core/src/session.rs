@@ -437,20 +437,24 @@ impl<H: Host> ActionTarget for Arc<Attached<H>> {
         let state = self.state.lock();
         (self.binding(&state) == *binding).then(|| state.captures.source_seq())
     }
-    async fn dispatch(&self, _: &(), batch: Dispatch<'_>) -> AdapterStepOutcome {
+    async fn dispatch(&self, _: &(), batch: Dispatch<'_>) -> crate::execution::DispatchOutcome {
+        use crate::execution::DispatchOutcome::Steps;
         if batch.cancel.is_cancelled() {
-            return AdapterStepOutcome::rejected("cancelled", "action cancelled before dispatch");
+            return Steps(AdapterStepOutcome::rejected(
+                "cancelled",
+                "action cancelled before dispatch",
+            ));
         }
         if let Err(err) = batch.fence.verify_live() {
-            return AdapterStepOutcome::rejected(err.code(), err.to_string());
+            return Steps(AdapterStepOutcome::rejected(err.code(), err.to_string()));
         }
         let invalidated = {
             let state = self.state.lock();
             if self.binding(&state) != batch.envelope.binding {
-                return AdapterStepOutcome::rejected(
+                return Steps(AdapterStepOutcome::rejected(
                     "stale_observation",
                     "target changed before dispatch",
-                );
+                ));
             }
             state.invalidated.clone()
         };
@@ -487,7 +491,7 @@ impl<H: Host> ActionTarget for Arc<Attached<H>> {
         if let AdapterStepOutcome::Executed { completed_steps } = outcome
             && completed_steps != batch.native.len()
         {
-            return AdapterStepOutcome::UncertainAfterDispatch {
+            return Steps(AdapterStepOutcome::UncertainAfterDispatch {
                 completed_steps: completed_steps.min(batch.native.len()),
                 first_unknown_step: if completed_steps < batch.native.len() {
                     completed_steps
@@ -499,9 +503,9 @@ impl<H: Host> ActionTarget for Arc<Attached<H>> {
                     "host confirmed {completed_steps} of {} steps",
                     batch.native.len()
                 ),
-            };
+            });
         }
-        outcome
+        Steps(outcome)
     }
     async fn capture_after(
         &self,

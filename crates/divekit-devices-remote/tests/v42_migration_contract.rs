@@ -3893,7 +3893,7 @@ async fn tuning_negotiated_control_ops_and_deadlines() {
     let session = V42ControlSession::from_stdio_with_timeout("h", "v42:h:desktop", r, w, 0, 5)
         .await
         .unwrap();
-    let op = json!({"call_id":"c", "shot_id":"s", "steps":[{"kind":"click_ref","ref_id":"u"}]});
+    let op = json!({"call_id":"c", "shot_id":"s", "steps":[{"op":"click_ref","ref_id":"u"}]});
     assert!(matches!(
         session.command("act", op.clone()).await,
         Err(RemoteDriverError::Unsupported(_))
@@ -3926,12 +3926,21 @@ async fn tuning_negotiated_control_ops_and_deadlines() {
                 assert_eq!(data["call_id"], "c");
                 assert_eq!(data["shot_id"], "s");
                 assert_eq!(data["steps"][0]["ref_id"], "u");
-                write.write_all(format!("{}\n", json!({"ok":true, "id":data["id"], "data":{"delivery_status":"accepted"}})).as_bytes()).await.unwrap();
+                write
+                    .write_all(
+                        format!(
+                            "{}\n",
+                            json!({"ok":true, "id":data["id"], "data":cua_receipt()})
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
                 continue;
             }
-            assert_eq!(data["roi"], json!([1, 2, 3, 4]));
+            assert_eq!(data["roi"], json!({"x":1,"y":2,"width":3,"height":4}));
             tokio::time::sleep(Duration::from_millis(30)).await;
-            let reply = json!({"ok":true, "id":data["id"], "data":{"shot_id":"s"}});
+            let reply = json!({"ok":true, "id":data["id"], "data":cua_observation()});
             if data["id"] == 1 {
                 write
                     .write_all(format!("{reply}\n").as_bytes())
@@ -3940,7 +3949,7 @@ async fn tuning_negotiated_control_ops_and_deadlines() {
             }
         }
     });
-    let obs = json!({"roi":[1,2,3,4]});
+    let obs = json!({"roi":{"x":1,"y":2,"width":3,"height":4}});
     assert_eq!(
         session
             .command_with_deadline_ms("observe", obs.clone(), Some(0))
@@ -3981,7 +3990,10 @@ async fn tuning_act_eof_is_unknown_without_replay() {
         assert_eq!(data["call_id"], "once");
     });
     let response = session
-        .command("act", json!({"call_id":"once", "steps":[{"kind":"click"}]}))
+        .command(
+            "act",
+            json!({"call_id":"once", "steps":[{"op":"click","x":1,"y":2}]}),
+        )
         .await;
     receive.await.unwrap();
     assert!(matches!(
@@ -3992,4 +4004,107 @@ async fn tuning_act_eof_is_unknown_without_replay() {
             ..
         })
     ));
+}
+
+fn cua_state() -> Value {
+    json!({"owner_kind":"agent", "epoch":2, "manual_lock":false, "active_gesture":false,
+        "soft_yield_remaining_ms":0, "soft_yield_window_ms":0, "physical_watch_active":true,
+        "emergency_cooldown_remaining_ms":0})
+}
+
+fn cua_observation() -> Value {
+    json!({"shot_id":"s", "context_id":"ctx", "target_generation":9, "geometry_rev":3, "captured_at_ms":10,
+        "geometry":{"kind":"display", "display_id":1, "origin_x":0, "origin_y":0, "width":99, "height":55,
+            "scale_percent":100, "rotation_deg":0, "occluded":false}, "control_state":cua_state()})
+}
+
+fn cua_receipt() -> Value {
+    json!({"call_id":"c", "context_id":"ctx", "deduplicated":false, "delivery_status":"accepted",
+        "completed_steps":1, "total_steps":1, "step_results":[{"index":0,"op":"click_ref","delivery_status":"accepted"}],
+        "cleanup_unconfirmed":false, "control_state":cua_state()})
+}
+
+#[tokio::test]
+async fn fusion_validate_cua_replies_on_control_stream() {
+    let (client, mut peer) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(client);
+    peer.write_all(b"{\"event\":\"status\",\"control_ops\":{\"act\":[\"steps\",\"call_id\",\"context_id\"],\"control_state\":[\"context_id\"],\"handoff\":[\"action\"],\"observe\":[\"include_image\"]}}\n").await.unwrap();
+    let session = V42ControlSession::from_stdio("h", "v42:h:desktop", read, write)
+        .await
+        .unwrap();
+    let mut stream = BufReader::new(peer);
+    let act =
+        json!({"call_id":"c","context_id":"ctx","steps":[{"op":"click_ref","ref_id":"node"}]});
+    let mut missing = cua_receipt();
+    missing.as_object_mut().unwrap().remove("call_id");
+    let mut malformed = vec![missing, json!({})];
+    for (key, value) in [
+        ("call_id", json!("wrong")),
+        ("context_id", json!("wrong")),
+        ("delivery_status", json!("ok")),
+        ("completed_steps", json!(2)),
+        ("total_steps", json!(0)),
+        ("first_uncertain_step", json!(0)),
+        ("cleanup_unconfirmed", json!("false")),
+        ("step_results", json!([])),
+    ] {
+        let mut invalid = cua_receipt();
+        invalid[key] = value;
+        malformed.push(invalid);
+    }
+    let mut cases = malformed
+        .into_iter()
+        .map(|data| ("act", act.clone(), data, false))
+        .collect::<Vec<_>>();
+    cases.push(("act", act, cua_receipt(), true));
+    for (op, req, data) in [
+        ("observe", json!({"include_image":false}), cua_observation()),
+        ("control_state", json!({}), cua_state()),
+        (
+            "handoff",
+            json!({"action":"yield_to_human"}),
+            json!({"revoked_owners":["agent"], "control_state":cua_state()}),
+        ),
+    ] {
+        cases.push((op, req.clone(), json!({}), false));
+        cases.push((op, req, data, true));
+    }
+    for (op, params, data, valid) in cases {
+        let respond = async {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let sent: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(sent["op"], op);
+            let response = json!({"id":sent["id"], "ok":true, "data":data});
+            stream
+                .get_mut()
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(session.command(op, params), respond)
+        })
+        .await
+        .unwrap();
+        if valid {
+            assert_eq!(result.unwrap(), data);
+        } else if matches!(op, "act" | "handoff") {
+            assert!(
+                matches!(
+                    result,
+                    Err(RemoteDriverError::UnknownDelivery {
+                        replay_suppressed: true,
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(RemoteDriverError::Protocol(_))),
+                "{result:?}"
+            );
+        }
+    }
 }

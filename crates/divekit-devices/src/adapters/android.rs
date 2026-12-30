@@ -2446,6 +2446,7 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                     let captured_at_ms = now_unix_ms()
                         .saturating_sub(frame.received_at.elapsed().as_millis() as u64);
                     Ok(AdapterObserveOutput {
+                        remote: None,
                         observation_id: obs_id,
                         source_seq: frame.seq,
                         captured_at_ms,
@@ -2706,6 +2707,7 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                 }
             };
             Ok(AdapterObserveOutput {
+                remote: None,
                 observation_id: obs_id,
                 source_seq,
                 captured_at_ms: now_unix_ms(),
@@ -2929,6 +2931,9 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                             "unsupported_touch_modifier",
                             "Android touch does not support modifiers",
                         );
+                    }
+                    ActionStep::Scroll { x: None, .. } | ActionStep::Drag { steps: Some(_), .. } => {
+                        return AdapterStepOutcome::rejected("unsupported_step", "Android swipe requires a point and uses duration, not steps");
                     }
                     ActionStep::Click { button, .. }
                     | ActionStep::Drag { button, .. }
@@ -3588,8 +3593,8 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                             .map(|_| ())
                     }
                     ActionStep::Scroll {
-                        x,
-                        y,
+                        x: Some(x),
+                        y: Some(y),
                         delta_x,
                         delta_y,
                     } => {

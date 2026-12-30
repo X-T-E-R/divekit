@@ -46,7 +46,14 @@ impl TargetView {
     }
 }
 
+pub enum DispatchOutcome {
+    Steps(AdapterStepOutcome),
+    /// Already settled by the authoritative target, including any requested after-shot.
+    Remote(Box<(ActionReceipt, Option<ObservedFrame>)>),
+}
+
 pub struct Dispatch<'a> {
+    pub remote_batch: bool,
     pub envelope: &'a ActionEnvelope,
     pub geometry: &'a TargetGeometry,
     pub observation_id: u64,
@@ -70,7 +77,7 @@ pub trait ActionTarget: Clone + Send + Sync + 'static {
         &self,
         receiver: &Self::Receiver,
         batch: Dispatch<'_>,
-    ) -> impl Future<Output = AdapterStepOutcome> + Send;
+    ) -> impl Future<Output = DispatchOutcome> + Send;
     /// Once per leader, after cleanup. Never invoked for a cached replay.
     fn settled(
         &self,
@@ -765,6 +772,7 @@ impl ActionKernel {
             .dispatch(
                 &receiver,
                 Dispatch {
+                    remote_batch: rec.kind.is_some() && rec.caps.remote_batch(),
                     envelope: &envelope,
                     geometry: &geometry,
                     observation_id: supplied_obs_id,
@@ -791,7 +799,12 @@ impl ActionKernel {
             None
         };
         let mut receipt = match step_outcome {
-            AdapterStepOutcome::Executed { completed_steps } => {
+            DispatchOutcome::Remote(result) => {
+                let (receipt, observation) = *result;
+                *after = observation;
+                receipt
+            }
+            DispatchOutcome::Steps(AdapterStepOutcome::Executed { completed_steps }) => {
                 let mut evidence_ref = None;
                 let mut observe_after_error = None;
                 let mut delivery_status = DeliveryStatus::Accepted;
@@ -849,11 +862,11 @@ impl ActionKernel {
                     cleanup_unconfirmed: None,
                 }
             }
-            AdapterStepOutcome::FailedBeforeDispatch {
+            DispatchOutcome::Steps(AdapterStepOutcome::FailedBeforeDispatch {
                 completed_steps,
                 error_code,
                 error_message,
-            } => ActionReceipt {
+            }) => ActionReceipt {
                 call_id: envelope.call_id.clone(),
                 paste,
                 delivery_status: if completed_steps == 0 {
@@ -871,12 +884,12 @@ impl ActionKernel {
                 observe_after_error: None,
                 cleanup_unconfirmed: None,
             },
-            AdapterStepOutcome::UncertainAfterDispatch {
+            DispatchOutcome::Steps(AdapterStepOutcome::UncertainAfterDispatch {
                 completed_steps,
                 first_unknown_step,
                 error_code,
                 error_message,
-            } => ActionReceipt {
+            }) => ActionReceipt {
                 call_id: envelope.call_id.clone(),
                 paste,
                 delivery_status: DeliveryStatus::Unknown,
@@ -898,7 +911,7 @@ impl ActionKernel {
             let runtime = target.clone();
             let binding = envelope.binding.clone();
             let call = envelope.call_id.clone();
-            receipt.cleanup_unconfirmed = self
+            let local_cleanup = self
                 .tasks
                 .spawn(async move {
                     Self::finish_action_cleanup(
@@ -912,6 +925,12 @@ impl ActionKernel {
                 })
                 .await
                 .unwrap_or_else(|err| Some(format!("input cleanup task failed: {err}")));
+            if let Some(reason) = local_cleanup {
+                receipt.cleanup_unconfirmed = Some(match receipt.cleanup_unconfirmed {
+                    Some(remote) => format!("{remote}; {reason}"),
+                    None => reason,
+                });
+            }
         }
 
         target.settled(&envelope, &geometry, actor_origin, &receipt);

@@ -6,22 +6,53 @@
 //! - Windows single-UIA-instance action bridge (`win32_uia_bridge`) and WGC/DXGI window capture
 //!   extensions (`win32_capture`).
 
+#[cfg(all(feature = "tree", not(feature = "semantic-actions")))]
+/// Tree-only users cannot reach the semantic provider or invoke retained nodes.
+/// ```compile_fail
+/// use divekit_a11y::Provider;
+/// ```
+/// ```compile_fail
+/// use divekit_a11y::xa11y_core;
+/// ```
+/// ```compile_fail
+/// fn invoke(s: &divekit_a11y::WindowSnapshot) { s.tree().nodes[0].press().unwrap(); }
+/// ```
+/// ```compile_fail
+/// fn invoke(s: &divekit_a11y::WindowSnapshot) { s.element(s.window(), 0).unwrap().press().unwrap(); }
+/// ```
+/// ```compile_fail
+/// use divekit_a11y::win32_uia_bridge;
+/// ```
+mod readonly_contract {}
+
 pub mod resolve;
+#[cfg(feature = "semantic-actions")]
+pub use xa11y_core::{self, Element, Provider};
+#[cfg(all(
+    feature = "tree",
+    any(windows, target_os = "macos", target_os = "linux")
+))]
+mod reader;
 pub mod snapshot;
+#[cfg(all(
+    feature = "tree",
+    any(windows, target_os = "macos", target_os = "linux")
+))]
+pub use reader::TreeReader;
 pub use resolve::{NativeWindow, RefEvidence, WindowKey};
 pub use snapshot::WindowSnapshot;
 
 #[cfg(all(target_os = "windows", feature = "capture"))]
 pub mod win32_capture;
 
-#[cfg(all(target_os = "windows", feature = "tree"))]
+#[cfg(all(target_os = "windows", feature = "semantic-actions"))]
 pub mod win32_host;
 
-#[cfg(all(target_os = "windows", feature = "tree"))]
+#[cfg(all(target_os = "windows", feature = "semantic-actions"))]
 pub mod win32_uia_bridge;
 
 pub use xa11y_core::{
-    self, Delivery, Element, ElementData, Error as A11yError, NodeIdentity, Provider, Rect as A11yRect,
+    CaptureOptions, CancelToken, Delivery, ElementData, Error as A11yError, NodeIdentity, Rect as A11yRect,
     Result as A11yResult, Role,
 };
 
@@ -29,13 +60,13 @@ pub use xa11y_core::{
 pub use xa11y_windows::WindowsInputProvider;
 #[cfg(all(target_os = "windows", feature = "capture"))]
 pub use xa11y_windows::WindowsScreenshot;
-#[cfg(all(target_os = "windows", feature = "tree"))]
+#[cfg(all(target_os = "windows", feature = "semantic-actions"))]
 pub use xa11y_windows::{self, WindowsProvider};
 
-#[cfg(all(target_os = "macos", feature = "tree"))]
+#[cfg(all(target_os = "macos", feature = "semantic-actions"))]
 pub use xa11y_macos;
 
-#[cfg(all(target_os = "linux", feature = "tree"))]
+#[cfg(all(target_os = "linux", feature = "semantic-actions"))]
 pub use xa11y_linux;
 
 /// Upstream `xa11y` commit pinned for this four-crate import.

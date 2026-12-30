@@ -39,10 +39,10 @@ fn fingerprint(chord: &str) -> u64 {
     hasher.finish() | 1
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "driver"), test))]
 pub(super) use held::{HeldKeys, Route};
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "driver"), test))]
 mod held {
     use super::HotkeyClaims;
     use crate::desktop::InputSource;

@@ -1031,6 +1031,7 @@ impl RfbPveDeviceAdapter {
                 end_y,
                 button,
                 duration_ms,
+                steps: None,
             } => {
                 let (sx, sy) =
                     (*start_x as i32, *start_y as i32);
@@ -1051,10 +1052,9 @@ impl RfbPveDeviceAdapter {
                 delta_x,
                 delta_y,
             } => {
-                let (px, py) = (*x as i32, *y as i32);
                 Ok(vec![RfbAction::Scroll {
-                    x: Some(i64::from(px)),
-                    y: Some(i64::from(py)),
+                    x: x.map(|p| p as i64),
+                    y: y.map(|p| p as i64),
                     delta_x: delta_x.round() as i32,
                     delta_y: delta_y.round() as i32,
                 }])
@@ -1729,6 +1729,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 now_unix_ms()
             };
             Ok(AdapterObserveOutput {
+                remote: None,
                 observation_id: obs_id,
                 source_seq: fb_frame_seq,
                 captured_at_ms,

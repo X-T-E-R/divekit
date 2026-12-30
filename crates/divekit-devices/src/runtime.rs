@@ -27,7 +27,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use zeroize::Zeroizing;
 
 use crate::adapter::{
-    AdapterConnectContext, AdapterConnectOutput, AdapterStepOutcome, DeviceAdapter,
+    AdapterConnectContext, AdapterConnectOutput, DeviceAdapter,
     NativeStreamGuard,
 };
 use crate::arbiter::UnifiedDomainArbiter;
@@ -2890,7 +2890,34 @@ impl DeviceRuntime {
                 target: target_key.clone(),
             })?;
 
-        let mut output = adapter.observe(&target_key, &options, cancel).await?;
+        let output = adapter.observe(&target_key, &options, cancel).await?;
+        let binding = Binding {
+            runtime_instance: self.actions.runtime_instance,
+            key: target_key,
+            connection_generation: conn_gen,
+            geometry_rev: geom_rev,
+        };
+        self.commit_capture(
+            adapter.as_ref(),
+            binding,
+            capture_seq,
+            output,
+            options,
+            purpose,
+        )
+    }
+
+    fn commit_capture(
+        &self,
+        adapter: &dyn DeviceAdapter,
+        binding: Binding,
+        capture_seq: u64,
+        mut output: crate::adapter::AdapterObserveOutput,
+        options: ObserveOptions,
+        purpose: CapturePurpose<'_>,
+    ) -> Result<(ObservedFrame, (i32, i32)), DeviceError> {
+        let target_key = binding.key.clone();
+        let conn_gen = binding.connection_generation;
         let producer = match purpose {
             CapturePurpose::Screen { max_edge, last, .. } => Some((max_edge, last, xxh3_64(&output.bytes))),
             CapturePurpose::After(evidence) => {
@@ -2911,12 +2938,7 @@ impl DeviceRuntime {
         }
         let commit = captures.entry(target_key.clone()).or_default().commit(
             &mut rec.geometry,
-            Binding {
-                runtime_instance: self.actions.runtime_instance,
-                key: target_key.clone(),
-                connection_generation: conn_gen,
-                geometry_rev: geom_rev,
-            },
+            binding,
             capture_seq, &mut output, &options, self.config.dedup_capacity,
         )?;
         if !commit.late {
@@ -4423,9 +4445,50 @@ impl ActionTarget for DeviceAction {
             .then(|| cat.captures.get(&binding.key).map_or(0, CaptureHistory::source_seq))
     }
 
-    async fn dispatch(&self, adapter: &Self::Receiver, batch: Dispatch<'_>) -> AdapterStepOutcome {
+    async fn dispatch(
+        &self,
+        adapter: &Self::Receiver,
+        batch: Dispatch<'_>,
+    ) -> divekit_core::execution::DispatchOutcome {
+        use divekit_core::execution::DispatchOutcome::{Remote, Steps};
         let envelope = batch.envelope;
-        adapter.execute_steps(
+        if batch.remote_batch {
+            let capture_seq = envelope
+                .observe_after
+                .then(|| self.0.screen_hub.begin_capture(&envelope.binding.key));
+            let (mut receipt, observation) = match adapter.execute_batch(batch).await {
+                Ok(settled) => settled,
+                Err(outcome) => return Steps(outcome),
+            };
+            let mut after = None;
+            if let Some(seq) = capture_seq {
+                if let Some(output) = observation {
+                    let options = ObserveOptions {
+                        include_accessibility: true,
+                        ..Default::default()
+                    };
+                    match self.0.commit_capture(
+                        adapter.as_ref(),
+                        envelope.binding.clone(),
+                        seq,
+                        output,
+                        options,
+                        CapturePurpose::Observe,
+                    ) {
+                        Ok((frame, _)) => {
+                            receipt.evidence_ref = Some(frame.frame_ref.clone());
+                            after = Some(frame);
+                        }
+                        Err(err) => receipt.observe_after_error = Some(err.to_string()),
+                    }
+                } else if receipt.observe_after_error.is_none() {
+                    receipt.observe_after_error =
+                        Some("remote action returned no observation".into());
+                }
+            }
+            return Remote(Box::new((receipt, after)));
+        }
+        Steps(adapter.execute_steps(
             &envelope.binding.key,
             batch.geometry,
             batch.observation_id,
@@ -4434,7 +4497,7 @@ impl ActionTarget for DeviceAction {
             envelope.coordinate_mode,
             &envelope.steps,
             batch.cancel,
-        ).await
+        ).await)
     }
 
     fn settled(&self, env: &ActionEnvelope, geometry: &crate::TargetGeometry, actor: ActorOrigin, receipt: &ActionReceipt) {
@@ -4479,7 +4542,11 @@ impl ActionTarget for DeviceAction {
                         from: point(start_x, start_y)?,
                         to: point(end_x, end_y)?,
                     },
-                    S::Scroll { x, y, .. } => T::Scroll {
+                    S::Scroll {
+                        x: Some(x),
+                        y: Some(y),
+                        ..
+                    } => T::Scroll {
                         point: point(x, y)?,
                     },
                     S::LongPress { x, y, .. } => T::LongPress {
