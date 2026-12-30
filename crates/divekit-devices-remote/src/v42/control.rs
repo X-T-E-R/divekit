@@ -1000,6 +1000,7 @@ impl V42ControlSession {
 
     /// Same units and policy as `V42ControlConfig::command_timeout_ms`:
     /// `None` inherits the session, `Some(0)` waits indefinitely, otherwise milliseconds.
+    /// For `act`, explicit waits and drag durations are added to any finite budget.
     pub async fn command_with_deadline_ms(
         &self,
         op: &str,
@@ -1108,6 +1109,17 @@ impl V42ControlSession {
             Some(Duration::ZERO) => (self.default_timeout_ms != 0)
                 .then(|| Duration::from_millis(self.default_timeout_ms)),
             explicit => explicit,
+        };
+        let deadline = match (op, deadline, clean.get("steps").and_then(Value::as_array)) {
+            ("act", Some(base), Some(steps)) => Some(steps.iter().fold(base, |budget, step| {
+                let duration = match step["op"].as_str() {
+                    Some("wait") => step["ms"].as_u64(),
+                    Some("drag") => step["duration_ms"].as_u64(),
+                    _ => None,
+                };
+                budget.saturating_add(Duration::from_millis(duration.unwrap_or_default()))
+            })),
+            _ => deadline,
         };
         let data = self
             .execute_command(op, &mut clean, deadline, authorize)

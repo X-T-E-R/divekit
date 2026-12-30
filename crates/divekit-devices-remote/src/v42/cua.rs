@@ -239,7 +239,11 @@ impl Observation {
         }
         if let Some(tree) = &self.a11y {
             for (i, node) in tree.nodes.iter().enumerate() {
-                if node.parent_index.is_some_and(|p| p as usize >= i) || node.ref_id.is_empty() {
+                if node.ref_id.is_empty()
+                    || node
+                        .parent_index
+                        .is_some_and(|p| p as usize == i || p as usize >= tree.nodes.len())
+                {
                     return Err(format!("invalid accessibility node {i}"));
                 }
             }
@@ -285,7 +289,6 @@ impl Receipt {
                 Delivery::Accepted | Delivery::ExecutedWithEvidence
             );
             if accepted != (result.index < done)
-                || (accepted && result.error.is_some())
                 || (unknown == Some(result.index) && result.delivery_status != Delivery::Unknown)
                 || (result.delivery_status == Delivery::Unknown
                     && receipt.delivery_status != Delivery::Unknown)

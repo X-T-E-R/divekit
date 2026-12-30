@@ -14,12 +14,14 @@ type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Only XTEST slave devices are synthetic. Unknown IDs count as human input.
 pub struct XInputSources {
     synthetic: Vec<u16>,
+    #[cfg(feature = "driver")]
     pointers: Vec<u16>,
 }
 
 impl XInputSources {
     pub fn from_devices(devices: &[xinput::XIDeviceInfo]) -> Self {
         Self {
+            #[cfg(feature = "driver")]
             pointers: devices
                 .iter()
                 .filter(|d| d.enabled && d.type_ == DeviceType::SLAVE_POINTER)
@@ -46,11 +48,12 @@ impl XInputSources {
     }
 
     // Unknown sources still cause takeover, but cannot authorize a review.
+    #[cfg(feature = "driver")]
     pub fn physical_pointer(&self, sourceid: u16) -> bool {
         self.pointers.contains(&sourceid) && self.classify(sourceid) == InputSource::Physical
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "driver"))]
     pub fn allow_source_for_test(&mut self, sourceid: u16) {
         self.synthetic.retain(|&id| id != sourceid);
         if !self.pointers.contains(&sourceid) {

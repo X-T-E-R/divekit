@@ -1670,9 +1670,12 @@ exit 2
         (session, inputs)
     }
 
-    #[tokio::test]
-    async fn fusion_v42_routes_refs_and_original_coordinates_only_as_one_negotiated_batch() {
-        let (_dir, adapter) = local_cli();
+    async fn cua_runtime() -> (
+        tempfile::TempDir,
+        Arc<DeviceRuntime>,
+        tokio::io::DuplexStream,
+    ) {
+        let (dir, adapter) = local_cli();
         let (client, mut peer) = tokio::io::duplex(64 * 1024);
         let (read, write) = tokio::io::split(client);
         let status = json!({"event":"status","control":true,"display":{"id":1,"width":512,"height":288},
@@ -1690,9 +1693,82 @@ exit 2
         let rt = DeviceRuntime::new_in_memory();
         rt.register_adapter(adapter);
         rt.refresh_all(CancellationToken::new()).await;
+        (dir, rt, peer)
+    }
+
+    fn cua_state() -> Value {
+        json!({"owner_kind":"agent", "epoch":9,"manual_lock":false,"active_gesture":false,"soft_yield_remaining_ms":0,"soft_yield_window_ms":0,"physical_watch_active":true,"emergency_cooldown_remaining_ms":0})
+    }
+
+    #[tokio::test]
+    async fn fusion_v42_observe_after_failure_preserves_accepted_batch() {
+        let (_dir, rt, peer) = cua_runtime().await;
+        let mut action = batch(
+            &rt,
+            rt.current_binding(KEY).unwrap(),
+            "after",
+            vec![
+                ActionStep::Key {
+                    keys: vec!["Tab".into()],
+                },
+                ActionStep::Key {
+                    keys: vec!["Enter".into()],
+                },
+            ],
+        );
+        action.observe_after = true;
+        let respond = async {
+            let mut peer = BufReader::new(peer);
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "act");
+            assert_eq!(req["call_id"], "after");
+            assert_eq!(req["observe_after"], true);
+            assert_eq!(
+                req["steps"],
+                json!([{"op":"key","keys":["Tab"]},{"op":"key","keys":["Enter"]}])
+            );
+            let reply = json!({"id":req["id"],"ok":true,"data":{
+                "call_id":"after","context_id":"ctx","delivery_status":"accepted",
+                "completed_steps":2,"total_steps":2,"deduplicated":false,"cleanup_unconfirmed":false,
+                "control_state":cua_state(),"observation":null,"step_results":[
+                    {"index":0,"op":"key","delivery_status":"accepted"},
+                    {"index":1,"op":"key","delivery_status":"accepted","error":{
+                        "code":"stale_observation","message":"observation invalidated","retryable":false}}
+                ]}});
+            peer.get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(rt.act(action, CancellationToken::new()), respond)
+        })
+        .await
+        .unwrap();
+        let receipt = result.unwrap();
+        assert_eq!(
+            receipt.delivery_status,
+            DeliveryStatus::Accepted,
+            "{receipt:?}"
+        );
+        assert_eq!(receipt.completed_steps, 2);
+        assert_eq!(receipt.first_unknown_step, None);
+        assert_eq!(receipt.error_code, None);
+        assert_eq!(receipt.error_message, None);
+        assert_eq!(
+            receipt.observe_after_error.as_deref(),
+            Some("observation invalidated")
+        );
+    }
+
+    #[tokio::test]
+    async fn fusion_v42_routes_refs_and_original_coordinates_only_as_one_negotiated_batch() {
+        let (_dir, rt, peer) = cua_runtime().await;
         let peer = tokio::spawn(async move {
             let mut peer = BufReader::new(peer);
-            let control = json!({"owner_kind":"agent", "epoch":9,"manual_lock":false,"active_gesture":false,"soft_yield_remaining_ms":0,"soft_yield_window_ms":0,"physical_watch_active":true,"emergency_cooldown_remaining_ms":0});
+            let control = cua_state();
             for id in 1..=4 {
                 let mut line = String::new();
                 peer.read_line(&mut line).await.unwrap();

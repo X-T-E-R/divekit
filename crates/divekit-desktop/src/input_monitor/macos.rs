@@ -122,37 +122,44 @@ pub(super) fn run(tx: Events, ready: Ready, stop: &AtomicBool) -> io::Result<()>
             "Input Monitoring",
         ));
     }
-    let disabled = Cell::new(false);
-    CGEventTap::with_enabled(
-        Tap::AnnotatedSession,
-        CGEventTapPlacement::HeadInsertEventTap,
-        CGEventTapOptions::ListenOnly,
-        tap_events(),
-        |_, kind, event| {
-            if matches!(
-                kind,
-                Event::TapDisabledByTimeout | Event::TapDisabledByUserInput
-            ) {
-                disabled.set(true);
-            } else if let Some(event) = classify(event, kind, || 1., || false, |_, _| "Key".into())
-            {
-                let _ = tx.send(event);
-            }
-            CallbackResult::Keep
-        },
-        || {
-            let _ = ready.send(());
-            while !stop.load(Ordering::Acquire) && !disabled.get() {
-                // SAFETY: pump the tap on the thread where it was installed.
-                unsafe {
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 1);
+    let mut ready = Some(ready);
+    while !stop.load(Ordering::Acquire) {
+        let disabled = Cell::new(None);
+        // with_enabled calls CGEventTapEnable and drops the old tap before a timeout retry.
+        CGEventTap::with_enabled(
+            Tap::AnnotatedSession,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::ListenOnly,
+            tap_events(),
+            |_, kind, event| {
+                if matches!(
+                    kind,
+                    Event::TapDisabledByTimeout | Event::TapDisabledByUserInput
+                ) {
+                    disabled.set(Some(kind));
+                } else if let Some(event) =
+                    classify(event, kind, || 1., || false, |_, _| "Key".into())
+                {
+                    let _ = tx.send(event);
                 }
-            }
-        },
-    )
-    .map_err(|_| io::Error::other("CGEventTapCreate failed"))?;
-    if disabled.get() {
-        return Err(io::Error::other("Quartz input tap disabled"));
+                CallbackResult::Keep
+            },
+            || {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
+                while !stop.load(Ordering::Acquire) && disabled.get().is_none() {
+                    // SAFETY: pump the tap on the thread where it was installed.
+                    unsafe {
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 1);
+                    }
+                }
+            },
+        )
+        .map_err(|_| io::Error::other("CGEventTapCreate failed"))?;
+        if matches!(disabled.get(), Some(Event::TapDisabledByUserInput)) {
+            return Err(io::Error::other("Quartz input tap disabled by user input"));
+        }
     }
     Ok(())
 }

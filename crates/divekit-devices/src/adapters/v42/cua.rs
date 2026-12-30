@@ -212,8 +212,18 @@ fn delivery_failure(err: RemoteDriverError) -> AdapterStepOutcome {
     AdapterStepOutcome::rejected(code, err.to_string())
 }
 
-fn receipt(remote: Receipt, ends: &[usize]) -> ActionReceipt {
+fn receipt(mut remote: Receipt, ends: &[usize], missing_after: bool) -> ActionReceipt {
     let completed_steps = ends.partition_point(|end| *end <= remote.completed_steps as usize);
+    // The host attaches a failed post-action capture to the last delivered step.
+    let observe_after_error = if missing_after && remote.completed_steps == remote.total_steps {
+        remote
+            .step_results
+            .last_mut()
+            .and_then(|step| step.error.take())
+            .map(|err| err.message)
+    } else {
+        None
+    };
     let error = remote.step_results.into_iter().find_map(|step| step.error);
     let (delivery_status, outcome) = match remote.delivery_status {
         Delivery::NotDispatched => (DeliveryStatus::NotDispatched, "rejected"),
@@ -240,7 +250,7 @@ fn receipt(remote: Receipt, ends: &[usize]) -> ActionReceipt {
             .cleanup_unconfirmed
             .then(|| "remote input cleanup unconfirmed".into()),
         evidence_ref: None,
-        observe_after_error: None,
+        observe_after_error,
     }
 }
 
@@ -303,7 +313,7 @@ impl V42DeviceAdapter {
             }
         };
         let observation = result.observation.take();
-        let mut receipt = receipt(result, &ends);
+        let mut receipt = receipt(result, &ends, env.observe_after && observation.is_none());
         let after = observation.and_then(|obs| {
             match self.read_cua_image(obs, &ObserveOptions::default()) {
                 Ok(output) => Some(output),

@@ -4025,6 +4025,76 @@ fn cua_receipt() -> Value {
 }
 
 #[tokio::test]
+async fn fusion_act_budget_includes_waits_and_drags_without_capping_unlimited() {
+    for (base_ms, delay_ms) in [(None, 70), (Some(0), 240), (Some(30), 300)] {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(client);
+        peer.write_all(
+            b"{\"event\":\"status\",\"control_ops\":{\"act\":[\"call_id\",\"steps\"]}}\n",
+        )
+        .await
+        .unwrap();
+        let session = V42ControlSession::from_stdio_with_timeout("h", "v42:h:desktop", r, w, 0, 10)
+            .await
+            .unwrap();
+        let params = json!({"call_id":"slow","steps":[
+            {"op":"wait","ms":60},
+            {"op":"drag","x1":1,"y1":2,"x2":3,"y2":4,"duration_ms":80},
+            {"op":"wait","ms":20}
+        ]});
+        let respond = async {
+            let mut peer = BufReader::new(peer);
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "act");
+            assert_eq!(req["steps"], params["steps"]);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let reply = json!({"id":req["id"],"ok":true,"data":{
+                "call_id":"slow","context_id":"ctx","deduplicated":false,"delivery_status":"accepted",
+                "completed_steps":3,"total_steps":3,"cleanup_unconfirmed":false,"control_state":cua_state(),
+                "step_results":[{"index":0,"op":"wait","delivery_status":"accepted"},
+                    {"index":1,"op":"drag","delivery_status":"accepted"},
+                    {"index":2,"op":"wait","delivery_status":"accepted"}]}});
+            let sent = peer
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await;
+            if base_ms != Some(30) {
+                sent.unwrap();
+            }
+        };
+        let act = async {
+            if base_ms.is_none() {
+                session
+                    .cua_act(params.clone(), || Ok(()))
+                    .await
+                    .map(|r| u64::from(r.completed_steps))
+            } else {
+                session
+                    .command_with_deadline_ms("act", params.clone(), base_ms)
+                    .await
+                    .map(|r| r["completed_steps"].as_u64().unwrap())
+            }
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(act, respond) })
+                .await
+                .unwrap();
+        if base_ms == Some(30) {
+            assert!(
+                matches!(result, Err(RemoteDriverError::UnknownDelivery {
+                    ref reason, completed_steps: 0, replay_suppressed: true
+                }) if reason.contains("timed out after 190ms")),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), 3);
+        }
+    }
+}
+
+#[tokio::test]
 async fn fusion_validate_cua_replies_on_control_stream() {
     let (client, mut peer) = tokio::io::duplex(8192);
     let (read, write) = tokio::io::split(client);
@@ -4057,6 +4127,14 @@ async fn fusion_validate_cua_replies_on_control_stream() {
         .map(|data| ("act", act.clone(), data, false))
         .collect::<Vec<_>>();
     cases.push(("act", act, cua_receipt(), true));
+    for (parent, valid) in [(1, true), (0, false), (2, false)] {
+        let mut obs = cua_observation();
+        obs["a11y"] = json!({"truncated":false,"coord_space":"target_pixels","nodes":[
+            {"ref_id":"button","parent_index":parent,"role":"button","enabled":true,"focused":true,"evidence":"retained"},
+            {"ref_id":"root","role":"window","enabled":true,"focused":false,"evidence":"proof_only"}
+        ]});
+        cases.push(("observe", json!({"include_image":false}), obs, valid));
+    }
     for (op, req, data) in [
         ("observe", json!({"include_image":false}), cua_observation()),
         ("control_state", json!({}), cua_state()),

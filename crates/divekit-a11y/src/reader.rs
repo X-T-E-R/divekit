@@ -58,20 +58,15 @@ pub(crate) fn select_root(
         if root.pid() != Some(window.pid) {
             continue;
         }
-        match root.provider().native_window(root.data()) {
-            Ok(native) if native == window.native => {
-                if matched.replace(root).is_some() {
-                    return Err(ResolveError::AmbiguousTarget {
-                        count: 2,
-                        detail: "multiple accessibility roots for native window".into(),
-                    });
-                }
-            }
-            // An unrelated top-level with no native binding is not evidence for this one.
-            Ok(_)
-            | Err(xa11y_core::Error::ElementStale { .. } | xa11y_core::Error::Unsupported { .. }) =>
-                {}
-            Err(err) => return Err(crate::snapshot::backend(err)),
+        // A sibling AX window may have no native window ID.
+        let Ok(native) = root.provider().native_window(root.data()) else {
+            continue;
+        };
+        if native == window.native && matched.replace(root).is_some() {
+            return Err(ResolveError::AmbiguousTarget {
+                count: 2,
+                detail: "multiple accessibility roots for native window".into(),
+            });
         }
     }
     matched.ok_or_else(|| {

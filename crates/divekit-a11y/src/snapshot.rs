@@ -324,7 +324,9 @@ mod tests {
             assert!(WindowSnapshot::capture_native(key.clone(), &wrong, &options).is_err());
             assert!(select_root(&key, vec![wrong.clone()]).is_err());
             assert!(select_root(&key, vec![right.clone(), right.clone()]).is_err());
-            let picked = select_root(&key, vec![wrong, right]).unwrap();
+            let unbound = Element::new(base, provider.clone());
+            assert!(unbound.provider().native_window(unbound.data()).is_err());
+            let picked = select_root(&key, vec![wrong, unbound, right]).unwrap();
             assert_eq!(picked.name.as_deref(), Some("Main Window"));
             let snap = WindowSnapshot::capture_native(key.clone(), &picked, &options).unwrap();
             let saved = snap.saved_ref(1, None).unwrap();
