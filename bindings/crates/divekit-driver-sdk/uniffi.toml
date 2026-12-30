@@ -1,0 +1,3 @@
+# Ported from donors/cua/libs/cua-driver/rust/crates/cua-driver-sdk/uniffi.toml:1-5
+[bindings.python]
+cdylib_name = "divekit_driver_sdk"

@@ -1,0 +1,36 @@
+[package]
+name = "divekit-local-ipc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/X-T-E-R/divekit"
+homepage = "https://github.com/X-T-E-R/divekit"
+description = "Same-user local transport, bounded MessagePack framing and E1 client"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+desktop-direct = ["divekit-contract/desktop-direct"]
+
+[dependencies]
+divekit-contract = { path = "../divekit-contract" }
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "io-util", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+serde_json = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["test-util"] }
+uuid = { version = "1", features = ["v4"] }

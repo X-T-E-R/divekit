@@ -1,0 +1,58 @@
+[workspace]
+members = [
+    "crates/divekit-contract",
+    "crates/divekit-screen-wire",
+    "crates/divekit-a11y",
+    "crates/divekit-a11y/xa11y-core",
+    "crates/divekit-a11y/xa11y-windows",
+    "crates/divekit-a11y/xa11y-macos",
+    "crates/divekit-a11y/xa11y-linux",
+    "crates/divekit-frame",
+    "crates/divekit-local-ipc",
+    "crates/divekit-desktop",
+    "crates/divekit-core",
+    "crates/divekit-tools",
+    "crates/divekit-devices-android",
+    "crates/divekit-devices-remote",
+    "crates/divekit-devices",
+    "crates/divekit-bridge",
+    "tools/divekit-testkit",
+]
+exclude = ["bindings", "tests/wu-3.1"]
+resolver = "2"
+
+[workspace.lints.rust]
+# Safer unsafe (donors/IronRDP/Cargo.toml:50-55)
+unsafe_op_in_unsafe_fn = "warn"
+invalid_reference_casting = "warn"
+unused_unsafe = "warn"
+missing_unsafe_on_extern = "warn"
+unsafe_attr_outside_unsafe = "warn"
+# Correctness & Hygiene
+ambiguous_negative_literals = "warn"
+redundant_imports = "warn"
+unused_lifetimes = "warn"
+noop_method_call = "warn"
+
+[workspace.lints.clippy]
+# Safer unsafe (donors/IronRDP/Cargo.toml:84-94)
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+missing_safety_doc = "warn"
+transmute_ptr_to_ptr = "warn"
+as_ptr_cast_mut = "warn"
+cast_ptr_alignment = "warn"
+ptr_cast_constness = "warn"
+# Correctness & Zero-Panic in prod (donors/IronRDP/Cargo.toml:107-120 + clippy.toml allow-*-in-tests)
+unwrap_used = "warn"
+panic = "warn"
+get_unwrap = "warn"
+unused_result_ok = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+large_futures = "warn"
+clone_on_ref_ptr = "warn"
+# Explicitly suppress Rust 1.96+ noisy style lints on systems code (donors/arcbox/Cargo.toml:366-370)
+collapsible_if = "allow"
+duration_suboptimal_units = "allow"
+manual_is_multiple_of = "allow"

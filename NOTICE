@@ -1,0 +1,109 @@
+DiveKit notices
+===============
+
+Repository: https://github.com/X-T-E-R/divekit
+Companion product: https://github.com/X-T-E-R/kiki-dive
+
+Original DiveKit SDK work is offered under MIT OR Apache-2.0 (LICENSE-MIT and
+LICENSE-APACHE). Incorporated third-party work retains its own terms.
+
+The fork base is DeskDive 0.4.1, Copyright (c) 2026 DeskDive contributors,
+https://github.com/lymvista/DeskDive at 83eb2ae4b345e237af459d67cc2fa426b4d9b6b4.
+The protocol, screen wire and accessibility crates retain their source layout.
+The capture and input backends, execution owner, source pool and local transport
+are separated here as crates/divekit-desktop, crates/divekit-frame and
+crates/divekit-local-ipc. Changes include standalone feature selection, shared
+observation ownership, borrowed RGBA input, explicit motion and hover hooks and
+isolated tests.
+
+Source acknowledgments
+----------------------
+
+xa11y 0.16.4, Copyright (c) 2025 Stephen Crowe (MIT).
+https://github.com/xa11y/xa11y at 1d834b4f421bcc25d6fa1bf39f0c255d3d00612c.
+The four xa11y crates under crates/divekit-a11y include Win32 UIA initialization,
+timeout, integrity and handle adaptations. See crates/divekit-a11y/LICENSE-xa11y
+and crates/divekit-a11y/xa11y-windows/IA2-LICENSE for the IAccessible2 IDL terms.
+
+agent-desktop, https://github.com/vercel-labs/agent-desktop at
+5cea3a7d4a06193191602e34b11f61e2d70ddbd6. Saved reference resolution in
+crates/divekit-a11y/src/resolve.rs, UIA initialization, Win32 action delivery
+and macOS background keyboard code adapted under Apache-2.0. License texts below
+are relative to THIRD_PARTY_LICENSES/: agent-desktop-Apache-2.0.txt.
+
+Cua, Copyright (c) 2025 Cua AI, Inc. (MIT; cua-MIT.txt).
+https://github.com/trycua/cua at b3a4fcebd8f089a362d06e4df4e1a5db95491189.
+Adapted driver portions for WGC/DXGI, window capture and macOS window scoping.
+
+computer-use-linux, Copyright (c) 2026 Avi Fenesh (MIT; computer-use-linux-MIT.txt),
+56785f203097bc0b143a96b6e45fdfe516bee5f7. Adapted Wayland portal handling
+and X11 accessibility text verification.
+
+IronRDP, https://github.com/Devolutions/IronRDP at
+6a9e1a89dfab7c339acda6d24518942b232b96c1 (MIT option; IronRDP-MIT.txt):
+local transport patterns and workspace lints. arcbox,
+https://github.com/arcboxlabs/arcbox at 31419ccf96e624f9e40724c936c86147e1ca92bc
+(MIT option; arcbox-MIT.txt): lint settings.
+
+Selected crates.io dependencies
+-------------------------------
+
+tiny-skia (BSD-3-Clause; tiny-skia-BSD-3-Clause.txt)
+Copyright (c) 2011 Google Inc. All rights reserved.
+Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+https://github.com/linebender/tiny-skia
+
+zbus (MIT; zbus-MIT.txt), Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+https://github.com/z-galaxy/zbus
+zocket (MIT; zocket-MIT.txt), Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
+https://github.com/z-galaxy/zocket
+
+r-efi 7.2.0 (https://github.com/r-efi/r-efi):
+Dual/tri-licensed MIT OR Apache-2.0 OR LGPL-2.1-or-later; DiveKit selects
+the Apache-2.0 or MIT option.
+
+jpeg-encoder 0.7.1: (MIT OR Apache-2.0) AND IJG.
+
+Excluded bindings/ workspace only: uniffi 0.32.2 and cbindgen 0.29.4 are
+crates.io dependencies under MPL-2.0 (file-level copyleft; not pulled by the
+17-member root Cargo workspace).
+
+Device SDK and drivers
+----------------------
+
+Multi-device runtime and drivers live in crates/divekit-devices,
+crates/divekit-devices-remote and crates/divekit-devices-android, with shared
+action execution in crates/divekit-core, device schema projection in
+crates/divekit-tools and pixel operations in crates/divekit-frame.
+The IPC test harness (crates/divekit-devices/examples/ipc_test_harness.rs) and
+the UU topology adapted from Kiki plugins retain the Kiki plugin license,
+Copyright (c) 2026 Kiki contributors (MIT; Kiki-MIT.txt).
+
+DeskVNC, Copyright (c) 2026 Godwin Sam Josh (MIT option; DeskVNC-MIT.txt).
+https://github.com/psmux/DeskVNC. Adapted vnc-core and remote-pixel modules
+in crates/divekit-devices-remote/src/rfb/vnc_core, without the upstream UI.
+
+scrcpy-server v4.0, Copyright (C) 2018 Genymobile and (C) 2018-2026 Romain Vimont.
+Apache-2.0; see THIRD_PARTY_LICENSES/scrcpy-server-LICENSE.txt,
+crates/divekit-devices-android/assets/scrcpy-server-LICENSE and LICENSE-APACHE.
+Unmodified server binary, source URL and SHA-256 in
+crates/divekit-devices-android/assets/manifest.json.
+https://github.com/Genymobile/scrcpy/tree/v4.0
+
+OpenH264, Copyright (c) 2013 Cisco Systems (OpenH264-BSD-2-Clause.txt).
+https://github.com/cisco/openh264. Native decoder via openh264-sys2 when
+openh264-decode is enabled. The ADB, UU and V42 clients are external programs.
+
+Bridge, bindings and test tools
+-------------------------------
+
+Standalone model-free desktop bridge and stdio MCP server live in
+crates/divekit-bridge; the Kiki desktop plugin and E2E tests live in
+integrations/kiki-cua (MIT, Copyright (c) 2026 Kiki contributors, see
+integrations/kiki-cua/LICENSE and THIRD_PARTY_LICENSES/Kiki-MIT.txt); C ABI and
+UniFFI IPC-only driver SDK and bindgen live in bindings/crates/divekit-driver-sdk
+and bindings/crates/divekit-driver-bindgen (C ABI/UniFFI shell patterns adapted
+from Cua, Copyright (c) 2025 Cua AI, Inc., MIT, cua-MIT.txt, and local IPC
+transport deduplicated onto crates/divekit-local-ipc); verification harnesses
+live in tools/divekit-testkit, tests/wu-3.1 and tools/android-input-probe
+(source-only verification fixture; no compiled APK or signing keys are distributed).

@@ -1,0 +1,15 @@
+# Cargo build outputs (root & nested workspaces)
+/target/
+**/target/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Python / Node temporary artifacts
+__pycache__/
+*.py[cod]
+node_modules/

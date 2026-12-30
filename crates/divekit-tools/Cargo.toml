@@ -1,0 +1,18 @@
+[package]
+name = "divekit-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/X-T-E-R/divekit"
+homepage = "https://github.com/X-T-E-R/divekit"
+description = "Host-selected compact CUA tool schemas and argument mapping"
+
+[lints]
+workspace = true
+
+[dependencies]
+divekit-contract = { path = "../divekit-contract" }
+divekit-core = { path = "../divekit-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
