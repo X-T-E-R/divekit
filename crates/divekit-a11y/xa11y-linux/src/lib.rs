@@ -36,21 +36,21 @@ mod atspi;
 #[cfg(target_os = "linux")]
 mod events;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "physical-input"))]
 mod input;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "physical-input"))]
 mod wayland_input;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "physical-input"))]
 mod wayland_keymap;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "physical-input"))]
 mod wayland_layout;
 
 #[cfg(target_os = "linux")]
 mod scale;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "capture"))]
 mod screenshot;
 
 #[cfg(target_os = "linux")]
@@ -62,10 +62,10 @@ mod window;
 #[cfg(target_os = "linux")]
 pub use atspi::LinuxProvider;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "physical-input"))]
 pub use input::LinuxInputProvider;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "capture"))]
 pub use screenshot::LinuxScreenshot;
 
 #[cfg(not(target_os = "linux"))]

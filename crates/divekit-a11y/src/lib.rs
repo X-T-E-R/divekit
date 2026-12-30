@@ -7,14 +7,17 @@
 //!   extensions (`win32_capture`).
 
 pub mod resolve;
+pub mod snapshot;
+pub use resolve::{NativeWindow, RefEvidence, WindowKey};
+pub use snapshot::WindowSnapshot;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "capture"))]
 pub mod win32_capture;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "tree"))]
 pub mod win32_host;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "tree"))]
 pub mod win32_uia_bridge;
 
 pub use xa11y_core::{
@@ -22,13 +25,17 @@ pub use xa11y_core::{
     Result as A11yResult, Role,
 };
 
-#[cfg(target_os = "windows")]
-pub use xa11y_windows::{self, WindowsInputProvider, WindowsProvider, WindowsScreenshot};
+#[cfg(all(target_os = "windows", feature = "physical-input"))]
+pub use xa11y_windows::WindowsInputProvider;
+#[cfg(all(target_os = "windows", feature = "capture"))]
+pub use xa11y_windows::WindowsScreenshot;
+#[cfg(all(target_os = "windows", feature = "tree"))]
+pub use xa11y_windows::{self, WindowsProvider};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "tree"))]
 pub use xa11y_macos;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "tree"))]
 pub use xa11y_linux;
 
 /// Upstream `xa11y` commit pinned for this four-crate import.

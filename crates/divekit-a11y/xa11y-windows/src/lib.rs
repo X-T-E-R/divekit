@@ -32,7 +32,7 @@ mod event_plan;
 mod coords;
 #[cfg(target_os = "windows")]
 mod dpi;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "physical-input"))]
 mod input;
 #[cfg(target_os = "windows")]
 mod uia;
@@ -41,9 +41,10 @@ mod uipi;
 #[cfg(target_os = "windows")]
 mod uwp;
 
+#[cfg(feature = "capture")]
 mod screenshot;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "physical-input"))]
 pub use input::WindowsInputProvider;
 #[cfg(target_os = "windows")]
 pub use uia::{
@@ -51,7 +52,16 @@ pub use uia::{
     UIA_FAST_TRANSACTION_TIMEOUT_MS,
 };
 #[cfg(target_os = "windows")]
-pub use uipi::{check_target, UIPI_ELEVATED_WINDOW_CODE};
+pub use uipi::UIPI_ELEVATED_WINDOW_CODE;
+
+/// Keep the native windows crate's HWND private to this backend.
+#[cfg(target_os = "windows")]
+pub fn check_target(hwnd: isize, operation: &str) -> xa11y_core::Result<()> {
+    uipi::check_target(
+        windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void),
+        operation,
+    )
+}
 
 /// How many times an xa11y call on this thread switched it to Per-Monitor V2
 /// DPI awareness. Test support for the system-aware host test; not API.
@@ -61,6 +71,7 @@ pub fn __dpi_scope_switches() -> u64 {
     dpi::scope_switches()
 }
 
+#[cfg(feature = "capture")]
 pub use screenshot::WindowsScreenshot;
 
 #[cfg(not(target_os = "windows"))]

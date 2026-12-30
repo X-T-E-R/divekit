@@ -397,6 +397,7 @@ async fn d03_desktop_size_resize_delivers_meta_new_full_frame_and_resumes_increm
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
         )
         .await
@@ -801,6 +802,7 @@ async fn d04_slow_rect_consumer_overflow_recovers_independently_without_new_subs
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )

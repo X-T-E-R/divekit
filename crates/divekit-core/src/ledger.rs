@@ -23,7 +23,7 @@ enum DedupSlot<R: Clone> {
 }
 
 pub struct DedupLedger<R: Clone> {
-    capacity: usize,
+    capacity: Option<usize>,
     entries: HashMap<(String, String), DedupSlot<R>>,
     completed_order: VecDeque<(String, String)>,
 }
@@ -41,6 +41,11 @@ pub enum DedupAcquire<R: Clone> {
 
 impl<R: Clone> DedupLedger<R> {
     pub fn new(capacity: usize) -> Self {
+        Self::with_limit((capacity != 0).then_some(capacity))
+    }
+
+    /// None is unlimited, Some(0) coalesces in-flight callers but stores no receipts.
+    pub fn with_limit(capacity: Option<usize>) -> Self {
         Self {
             capacity,
             entries: HashMap::new(),
@@ -135,8 +140,8 @@ impl<R: Clone> DedupLedger<R> {
             },
         );
         self.completed_order.push_back(key);
-        if self.capacity > 0 {
-            while self.completed_order.len() > self.capacity {
+        if let Some(limit) = self.capacity {
+            while self.completed_order.len() > limit {
                 if let Some(oldest) = self.completed_order.pop_front() {
                     if matches!(self.entries.get(&oldest), Some(DedupSlot::Completed { .. })) {
                         self.entries.remove(&oldest);

@@ -45,11 +45,30 @@ impl CaptureHistory {
     pub fn commit(
         &mut self,
         current: &mut Option<TargetGeometry>,
-        mut binding: Binding,
+        binding: Binding,
         capture_seq: u64,
         output: &mut AdapterObserveOutput,
         options: &ObserveOptions,
         capacity: usize,
+    ) -> Result<CaptureCommit, DeviceError> {
+        self.commit_with_limit(
+            current,
+            binding,
+            capture_seq,
+            output,
+            options,
+            (capacity != 0).then_some(capacity),
+        )
+    }
+
+    pub(crate) fn commit_with_limit(
+        &mut self,
+        current: &mut Option<TargetGeometry>,
+        mut binding: Binding,
+        capture_seq: u64,
+        output: &mut AdapterObserveOutput,
+        options: &ObserveOptions,
+        capacity: Option<usize>,
     ) -> Result<CaptureCommit, DeviceError> {
         let stale = || DeviceError::StaleObservation {
             reason: format!(
@@ -105,10 +124,12 @@ impl CaptureHistory {
 
         if frame_ref.observation_id > 0 {
             self.writer_capture = capture_seq;
-            if capacity > 0 && self.writers.len() >= capacity {
-                self.writers.pop_front();
+            if capacity != Some(0) {
+                if capacity.is_some_and(|cap| self.writers.len() >= cap) {
+                    self.writers.pop_front();
+                }
+                self.writers.push_back(frame_ref.clone());
             }
-            self.writers.push_back(frame_ref.clone());
         }
         Ok(CaptureCommit {
             frame_ref,

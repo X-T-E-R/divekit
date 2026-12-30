@@ -475,6 +475,7 @@ async fn r2_a01_auto_pinned_phone_offline_refuses_drift_to_phone_b_with_zero_adb
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -496,6 +497,7 @@ async fn r2_a01_auto_pinned_phone_offline_refuses_drift_to_phone_b_with_zero_adb
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -586,6 +588,7 @@ async fn r2_a01_auto_pinned_phone_offline_refuses_drift_to_phone_b_with_zero_adb
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -970,6 +973,7 @@ async fn r2_a02_stream_swap_avoids_lost_and_refresh_preserves_negotiated_blocked
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -1260,6 +1264,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -1328,6 +1333,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -1361,6 +1367,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -1442,6 +1449,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -1534,6 +1542,7 @@ async fn r2_a03_store_metadata_roundtrip_per_device_isolation_and_observe_risk_w
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -1959,6 +1968,7 @@ async fn r2_a04_clipboard_paste_submit_false_honest_unconfirmed_and_fenced_relea
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2162,6 +2172,7 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2215,6 +2226,7 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2418,6 +2430,7 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2468,6 +2481,7 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2489,6 +2503,7 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2515,6 +2530,7 @@ async fn r2_a05_passive_stream_no_freeze_and_rotation_invalidates_binding() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2663,6 +2679,7 @@ async fn gate_purge_post_action_barrier_timeout_falls_back_to_latest_valid_frame
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2704,6 +2721,7 @@ async fn gate_purge_post_action_barrier_timeout_falls_back_to_latest_valid_frame
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2724,6 +2742,7 @@ async fn gate_purge_post_action_barrier_timeout_falls_back_to_latest_valid_frame
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )

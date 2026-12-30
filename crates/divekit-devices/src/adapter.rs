@@ -1307,8 +1307,15 @@ mod local_desktop {
                             Some(roi) => Some(Self::normalize_roi(win_bounds, roi)?.1),
                             None => None,
                         };
-                        let (bytes, w, h) = crate::pixels::encode_view(
-                            &frame.image, win_bounds, local_roi, &options,
+                        let accessibility = self
+                            .sample_ax(options.include_accessibility, Some(hwnd_str))
+                            .await;
+                        let (bytes, w, h) = crate::pixels::encode_view_with_nodes(
+                            &frame.image,
+                            win_bounds,
+                            local_roi,
+                            &options,
+                            &accessibility.nodes,
                         )?;
                         let dpi = if dpi.is_finite() && dpi > 0.0 { dpi } else { 1.0 };
                         let logical_w =
@@ -1343,7 +1350,7 @@ mod local_desktop {
                             bytes,
                             pointer: None,
                             active_window_title: if title.is_empty() { None } else { Some(title) },
-                            accessibility: self.sample_ax(options.include_accessibility, Some(hwnd_str)).await,
+                            accessibility,
                             crop_applied: local_roi,
                         });
                     }
@@ -1423,7 +1430,6 @@ mod local_desktop {
 
                 let crop_applied = roi_pair.map(|(_, local)| local);
                 let raster_roi = crop_applied.filter(|_| captured_roi != roi_pair.map(|(screen, _)| screen));
-                let (bytes, w, h) = crate::pixels::encode_view(&obs.frame, obs.bounds, raster_roi, &options)?;
 
                 let source_seq = self.source_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let geometry = Self::monitor_geometry(monitor, 1);
@@ -1435,6 +1441,13 @@ mod local_desktop {
                         obs.active_window.as_ref().map(|w| w.id.as_str()),
                     )
                     .await;
+                let (bytes, w, h) = crate::pixels::encode_view_with_nodes(
+                    &obs.frame,
+                    obs.bounds,
+                    raster_roi,
+                    &options,
+                    &accessibility.nodes,
+                )?;
                 let active_window_title = obs.active_window.map(|w| w.title);
 
                 Ok(AdapterObserveOutput {

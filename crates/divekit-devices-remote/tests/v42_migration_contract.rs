@@ -2302,10 +2302,12 @@ async fn v4_control_timeouts_default_45s_and_zero_not_1ms() {
     assert_eq!(DEFAULT_CONTROL_COMMAND_TIMEOUT_MS, 45_000);
     assert_eq!(DEFAULT_V42_COMMAND_TIMEOUT_MS, 45_000);
     let mut config = V42ControlConfig::new("m1-mbp");
-    config.open_timeout_ms = 0;
-    config.command_timeout_ms = 0;
-    assert_eq!(config.effective_open_timeout_ms(), 45_000);
-    assert_eq!(config.effective_command_timeout_ms(), 45_000);
+    for (value, expected) in [(None, 45_000), (Some(0), 0), (Some(17), 17)] {
+        config.open_timeout_ms = value;
+        config.command_timeout_ms = value;
+        assert_eq!(config.effective_open_timeout_ms(), expected);
+        assert_eq!(config.effective_command_timeout_ms(), expected);
+    }
 
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (client_read, client_write) = tokio::io::split(client);
@@ -2346,7 +2348,7 @@ async fn v4_control_timeouts_default_45s_and_zero_not_1ms() {
         0,
     )
     .await
-    .expect("zero open timeout must select the 45s default, not 1ms");
+    .expect("zero open timeout must disable the deadline");
     let resp = tokio::time::timeout(
         Duration::from_secs(3),
         session.command_with_timeout("status", json!({}), 0),
@@ -3837,4 +3839,117 @@ async fn split_v42_control_selection_replaces_geometry_without_caching_image_dat
     assert_eq!(status["display"]["id"], 2);
     assert!(status.get("png_base64").is_none());
     receiver.await.unwrap();
+}
+
+#[tokio::test]
+async fn tuning_negotiated_control_ops_and_deadlines() {
+    let (client, peer) = tokio::io::duplex(8192);
+    let (r, w) = tokio::io::split(client);
+    let (read, mut write) = tokio::io::split(peer);
+    write
+        .write_all(b"{\"event\":\"status\",\"control\":true}\n")
+        .await
+        .unwrap();
+    let session = V42ControlSession::from_stdio_with_timeout("h", "v42:h:desktop", r, w, 0, 5)
+        .await
+        .unwrap();
+    let op = json!({"call_id":"c", "shot_id":"s", "steps":[{"kind":"click_ref","ref_id":"u"}]});
+    assert!(matches!(
+        session.command("act", op.clone()).await,
+        Err(RemoteDriverError::Unsupported(_))
+    ));
+    write.write_all(b"{\"event\":\"status\",\"control_ops\":{\"act\":[\"call_id\",\"shot_id\",\"steps\"],\"observe\":[\"roi\"]}}\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while session
+            .last_status()
+            .await
+            .unwrap()
+            .get("control_ops")
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        session.command("act", json!({"stepz":[]})).await,
+        Err(RemoteDriverError::Unsupported(_))
+    ));
+    let peer = tokio::spawn(async move {
+        let mut lines = BufReader::new(read).lines();
+        for expected in ["observe", "act", "observe"] {
+            let data: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(data["op"], expected);
+            if expected == "act" {
+                assert_eq!(data["call_id"], "c");
+                assert_eq!(data["shot_id"], "s");
+                assert_eq!(data["steps"][0]["ref_id"], "u");
+                write.write_all(format!("{}\n", json!({"ok":true, "id":data["id"], "data":{"delivery_status":"accepted"}})).as_bytes()).await.unwrap();
+                continue;
+            }
+            assert_eq!(data["roi"], json!([1, 2, 3, 4]));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let reply = json!({"ok":true, "id":data["id"], "data":{"shot_id":"s"}});
+            if data["id"] == 1 {
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let obs = json!({"roi":[1,2,3,4]});
+    assert_eq!(
+        session
+            .command_with_timeout("observe", obs.clone(), 0)
+            .await
+            .unwrap()["shot_id"],
+        "s"
+    );
+    assert_eq!(
+        session.command_with_timeout("act", op, 1000).await.unwrap()["delivery_status"],
+        "accepted"
+    );
+    assert!(matches!(
+        session.command("observe", obs).await,
+        Err(RemoteDriverError::Timeout { timeout_ms: 5, .. })
+    ));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn tuning_act_eof_is_unknown_without_replay() {
+    let (client, mut peer) = tokio::io::duplex(4096);
+    let (r, w) = tokio::io::split(client);
+    peer.write_all(b"{\"event\":\"status\",\"control_ops\":{\"act\":[\"call_id\",\"steps\"]}}\n")
+        .await
+        .unwrap();
+    let session = V42ControlSession::from_stdio("h", "v42:h:desktop", r, w)
+        .await
+        .unwrap();
+    let receive = tokio::spawn(async move {
+        let line = BufReader::new(peer)
+            .lines()
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        let data: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(data["op"], "act");
+        assert_eq!(data["call_id"], "once");
+    });
+    let response = session
+        .command("act", json!({"call_id":"once", "steps":[{"kind":"click"}]}))
+        .await;
+    receive.await.unwrap();
+    assert!(matches!(
+        response,
+        Err(RemoteDriverError::UnknownDelivery {
+            completed_steps: 0,
+            replay_suppressed: true,
+            ..
+        })
+    ));
 }

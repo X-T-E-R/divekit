@@ -40,6 +40,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTransformPattern,
     UIA_BoundingRectanglePropertyId,
 };
+#[cfg(feature = "physical-input")]
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, GetWindowRect, WindowFromPoint, SM_CXVIRTUALSCREEN,
@@ -146,6 +147,7 @@ pub fn cached_bounding_rect(
 }
 
 /// `SendInput`; returns how many events were inserted.
+#[cfg(feature = "physical-input")]
 pub fn send_input(_scope: &DpiScope, inputs: &[INPUT]) -> u32 {
     assert_per_monitor();
     // SAFETY: `inputs` is a valid slice and the size matches `INPUT`.

@@ -5,6 +5,7 @@ fn main() {
         println!("cargo:rustc-cfg=feature=\"byok\"");
         println!("cargo:rustc-cfg=feature=\"i18n\"");
     }
+    #[cfg(feature = "driver")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let file = "src/desktop/macos/screenshot.m";
         println!("cargo:rerun-if-changed={file}");

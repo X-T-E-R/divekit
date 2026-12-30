@@ -73,7 +73,8 @@ pub const ALLOWED_CONTROL_OPS: &[&str] = &[
 fn is_side_effect_op(op: &str) -> bool {
     matches!(
         op,
-        "move"
+        "act"
+            | "move"
             | "click"
             | "drag"
             | "scroll"
@@ -211,10 +212,10 @@ pub struct V42ControlConfig {
     pub max_width: u32,
     /// `0` omits `--max-height` (CLI quality default).
     pub max_height: u32,
-    /// Open handshake timeout in ms; `0` uses [`DEFAULT_CONTROL_OPEN_TIMEOUT_MS`].
-    pub open_timeout_ms: u64,
-    /// Per-command response timeout in ms; `0` uses [`DEFAULT_CONTROL_COMMAND_TIMEOUT_MS`].
-    pub command_timeout_ms: u64,
+    /// None inherits the default; Some(0) waits for the handshake or disconnect.
+    pub open_timeout_ms: Option<u64>,
+    /// None inherits the default; Some(0) waits for a receipt or disconnect.
+    pub command_timeout_ms: Option<u64>,
 }
 
 impl V42ControlConfig {
@@ -227,8 +228,8 @@ impl V42ControlConfig {
             display_id: None,
             max_width: 0,
             max_height: 0,
-            open_timeout_ms: DEFAULT_CONTROL_OPEN_TIMEOUT_MS,
-            command_timeout_ms: DEFAULT_CONTROL_COMMAND_TIMEOUT_MS,
+            open_timeout_ms: None,
+            command_timeout_ms: None,
         }
     }
 
@@ -254,17 +255,15 @@ impl V42ControlConfig {
 
     #[must_use]
     pub fn effective_open_timeout_ms(&self) -> u64 {
-        effective_timeout_ms(self.open_timeout_ms, DEFAULT_CONTROL_OPEN_TIMEOUT_MS)
+        self.open_timeout_ms
+            .unwrap_or(DEFAULT_CONTROL_OPEN_TIMEOUT_MS)
     }
 
     #[must_use]
     pub fn effective_command_timeout_ms(&self) -> u64 {
-        effective_timeout_ms(self.command_timeout_ms, DEFAULT_CONTROL_COMMAND_TIMEOUT_MS)
+        self.command_timeout_ms
+            .unwrap_or(DEFAULT_CONTROL_COMMAND_TIMEOUT_MS)
     }
-}
-
-fn effective_timeout_ms(requested: u64, default: u64) -> u64 {
-    if requested == 0 { default } else { requested }
 }
 
 /// Builds the full argv for `v42 [context global args...] desktop control
@@ -753,8 +752,8 @@ impl V42ControlSession {
             Some(child),
             stderr_tail,
             secrets,
-            config.open_timeout_ms,
-            config.command_timeout_ms,
+            config.effective_open_timeout_ms(),
+            config.effective_command_timeout_ms(),
         )
         .await
     }
@@ -784,7 +783,7 @@ impl V42ControlSession {
     }
 
     /// Like [`V42ControlSession::from_stdio`] with explicit handshake / command
-    /// timeouts. Passing `0` selects the generous defaults (45 s), never 1 ms.
+    /// timeouts. Passing `0` disables the corresponding deadline.
     pub async fn from_stdio_with_timeout<R, W>(
         computer_id: impl Into<String>,
         target_id: impl Into<String>,
@@ -828,8 +827,7 @@ impl V42ControlSession {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        let open_ms = effective_timeout_ms(open_timeout_ms, DEFAULT_CONTROL_OPEN_TIMEOUT_MS);
-        let command_ms = effective_timeout_ms(command_timeout_ms, DEFAULT_CONTROL_COMMAND_TIMEOUT_MS);
+        let open_ms = open_timeout_ms;
         let shared = Arc::new(Mutex::new(ControlShared {
             pending: HashMap::new(),
             handshake: None,
@@ -847,7 +845,12 @@ impl V42ControlSession {
             Arc::clone(&secrets),
         ));
         let redact = |text: &str| redact_with(&secrets, text);
-        match tokio::time::timeout(Duration::from_millis(open_ms), handshake_rx).await {
+        let handshake = if open_ms == 0 {
+            Ok(handshake_rx.await)
+        } else {
+            tokio::time::timeout(Duration::from_millis(open_ms), handshake_rx).await
+        };
+        match handshake {
             Err(_) => {
                 task.abort();
                 if let Some(mut child) = child.take() {
@@ -887,7 +890,7 @@ impl V42ControlSession {
                 stderr_tail,
                 secrets,
                 next_id: AtomicU64::new(0),
-                default_timeout_ms: command_ms,
+                default_timeout_ms: command_timeout_ms,
             }),
         }
     }
@@ -976,46 +979,63 @@ impl V42ControlSession {
 
     /// Sends an allowlisted control op with default command timeout.
     pub async fn command(&self, op: &str, params: Value) -> Result<Value, RemoteDriverError> {
-        self.command_with_timeout(op, params, 0).await
+        self.command_with_optional_timeout(op, params, None).await
     }
 
     /// Sends an allowlisted control op with an explicit response timeout in ms.
     ///
-    /// Passing `0` selects the session default timeout (never 1 ms).
+    /// Passing `0` disables the deadline.
     pub async fn command_with_timeout(
         &self,
         op: &str,
         params: Value,
         timeout_ms: u64,
     ) -> Result<Value, RemoteDriverError> {
-        let effective_ms = effective_timeout_ms(timeout_ms, self.default_timeout_ms);
-        self.command_with_optional_timeout(
-            op,
-            params,
-            Some(Duration::from_millis(effective_ms)),
-        )
-        .await
+        self.command_with_optional_timeout(op, params, Some(Duration::from_millis(timeout_ms)))
+            .await
     }
 
     /// Sends an allowlisted control op with an optional response timeout.
     ///
-    /// `None` disables the timeout (waits indefinitely until explicit receipt or
-    /// session termination); `Some(Duration::ZERO)` uses the session default.
+    /// `None` inherits the session deadline; `Some(Duration::ZERO)` disables it.
+    /// Extended ops require `status.control_ops` mapping each op to an array
+    /// of supported top-level fields. Never drop a field or replay via legacy ops.
     pub async fn command_with_optional_timeout(
         &self,
         op: &str,
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, RemoteDriverError> {
-        let clean = sanitize_control_op(op, &params)?;
-        let effective_timeout = match timeout {
-            None => None,
-            Some(duration) if duration.is_zero() => {
-                Some(Duration::from_millis(self.default_timeout_ms))
+        let clean = if matches!(op, "observe" | "act") {
+            let Value::Object(mut fields) = params else {
+                return Err(RemoteDriverError::InvalidArguments(
+                    "expected an object".into(),
+                ));
+            };
+            let state = self.shared.lock().await;
+            let supported = state
+                .last_status
+                .as_ref()
+                .and_then(|s| s.get("control_ops"))
+                .and_then(|ops| ops.get(op))
+                .and_then(Value::as_array)
+                .ok_or_else(|| RemoteDriverError::Unsupported(format!("{op} not negotiated")))?;
+            for name in fields.keys() {
+                if matches!(name.as_str(), "id" | "op") || !supported.iter().any(|key| key == name)
+                {
+                    return Err(RemoteDriverError::Unsupported(format!(
+                        "{op}.{name} not negotiated"
+                    )));
+                }
             }
-            Some(duration) => Some(duration),
+            fields.insert("op".into(), Value::String(op.into()));
+            fields
+        } else {
+            sanitize_control_op(op, &params)?
         };
-        self.execute_command(op, clean, effective_timeout).await
+        let deadline = timeout.unwrap_or_else(|| Duration::from_millis(self.default_timeout_ms));
+        self.execute_command(op, clean, (!deadline.is_zero()).then_some(deadline))
+            .await
     }
 
     async fn execute_command(
@@ -1098,7 +1118,7 @@ impl V42ControlSession {
             }
             return Err(RemoteDriverError::UnknownDelivery {
                 reason,
-                completed_steps: 1,
+                completed_steps: usize::from(op != "act"),
                 replay_suppressed: true,
             });
         }
@@ -1118,7 +1138,7 @@ impl V42ControlSession {
                     if side_effect {
                         return Err(RemoteDriverError::UnknownDelivery {
                             reason,
-                            completed_steps: 1,
+                            completed_steps: usize::from(op != "act"),
                             replay_suppressed: true,
                         });
                     }
@@ -1132,6 +1152,13 @@ impl V42ControlSession {
         };
         let redact = |text: &str| self.redact_text(text);
         match reply {
+            Ok(PendingReply::WireOk(data)) if op == "act" && !data.is_object() => {
+                Err(RemoteDriverError::UnknownDelivery {
+                    reason: "act reply missing a structured receipt".into(),
+                    completed_steps: 0,
+                    replay_suppressed: true,
+                })
+            }
             Ok(PendingReply::WireOk(data)) => Ok(data),
             Ok(PendingReply::WireErr(wire)) => {
                 if side_effect && is_post_write_uncertain_session_error(&wire) {
@@ -1141,7 +1168,7 @@ impl V42ControlSession {
                     ));
                     return Err(RemoteDriverError::UnknownDelivery {
                         reason,
-                        completed_steps: 1,
+                        completed_steps: usize::from(op != "act"),
                         replay_suppressed: true,
                     });
                 }
@@ -1154,7 +1181,7 @@ impl V42ControlSession {
                         reason: format!(
                             "v42 desktop control op `{op}` was written but the session ended before explicit receipt: {reason}"
                         ),
-                        completed_steps: 1,
+                        completed_steps: usize::from(op != "act"),
                         replay_suppressed: true,
                     });
                 }
@@ -1179,7 +1206,7 @@ impl V42ControlSession {
                 if side_effect {
                     Err(RemoteDriverError::UnknownDelivery {
                         reason,
-                        completed_steps: 1,
+                        completed_steps: usize::from(op != "act"),
                         replay_suppressed: true,
                     })
                 } else {
@@ -1447,6 +1474,7 @@ async fn control_reader_loop<R>(
                                 status["window"] = data["window"].clone();
                                 for field in [
                                     "control",
+                                    "control_ops",
                                     "displays",
                                     "picture",
                                     "locked",

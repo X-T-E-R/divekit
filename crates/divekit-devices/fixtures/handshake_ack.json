@@ -18,7 +18,9 @@
     "control.gesture_eof.v1",
     "control.act_override_tristate.v1",
     "control.lease_receipt.v1",
-    "device.drain.v1"
+    "device.drain.v1",
+    "control.action_trace.v1",
+    "control.bound_gesture.v1"
   ],
   "pid": 4242,
   "protocol_version": 1,

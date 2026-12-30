@@ -324,6 +324,7 @@ async fn d05_1024x768_ten_1x1_incremental_updates_perform_zero_3mib_allocations_
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )

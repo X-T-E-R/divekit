@@ -7,6 +7,11 @@ license = "MIT"
 repository = "https://github.com/xa11y/xa11y"
 description = "macOS accessibility backend for xa11y (AXUIElement)"
 
+[features]
+default = ["physical-input", "capture"]
+physical-input = []
+capture = []
+
 [dependencies]
 xa11y-core = { path = "../xa11y-core", version = "=0.16.4", default-features = false }
 serde_json = "1"

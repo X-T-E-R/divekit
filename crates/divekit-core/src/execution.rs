@@ -71,6 +71,15 @@ pub trait ActionTarget: Clone + Send + Sync + 'static {
         receiver: &Self::Receiver,
         batch: Dispatch<'_>,
     ) -> impl Future<Output = AdapterStepOutcome> + Send;
+    /// Once per leader, after cleanup. Never invoked for a cached replay.
+    fn settled(
+        &self,
+        _env: &ActionEnvelope,
+        _geometry: &TargetGeometry,
+        _actor: ActorOrigin,
+        _receipt: &ActionReceipt,
+    ) {
+    }
     fn pending_paste(
         &self,
         _receiver: &Self::Receiver,
@@ -109,6 +118,18 @@ impl ActionKernel {
         arbiter: Arc<UnifiedDomainArbiter>,
         capacity: usize,
     ) -> Self {
+        Self::with_receipt_limit(
+            runtime_instance,
+            arbiter,
+            (capacity != 0).then_some(capacity),
+        )
+    }
+
+    pub fn with_receipt_limit(
+        runtime_instance: Uuid,
+        arbiter: Arc<UnifiedDomainArbiter>,
+        capacity: Option<usize>,
+    ) -> Self {
         Self {
             runtime_instance,
             arbiter,
@@ -117,7 +138,7 @@ impl ActionKernel {
             on_reclaim_stale_holders: RwLock::new(None),
             estop_cancel: Mutex::new(CancellationToken::new()),
             human_lock_cancels: Mutex::new(HashMap::new()),
-            action_dedup: Mutex::new(DedupLedger::new(capacity)),
+            action_dedup: Mutex::new(DedupLedger::with_limit(capacity)),
         }
     }
 
@@ -208,6 +229,10 @@ impl ActionKernel {
             });
         }
 
+        let handle =
+            tokio::runtime::Handle::try_current().map_err(|err| DeviceError::AdapterFailure {
+                message: format!("act requires a Tokio runtime: {err}"),
+            })?;
         // 1. `(owner, call_id)` in-flight + bounded LRU dedup check (F05).
         let fp = Self::fingerprint_action(&envelope, actor_origin);
         let dedup_key = (envelope.owner_id.clone(), envelope.call_id.clone());
@@ -331,7 +356,7 @@ impl ActionKernel {
 
         let mut in_flight_guard = ActInFlightGuard {
             runtime: runtime.clone(),
-            handle: tokio::runtime::Handle::current(),
+            handle,
             dedup_key: dedup_key.clone(),
             fingerprint: fp,
             call_id: envelope.call_id.clone(),
@@ -871,14 +896,16 @@ impl ActionKernel {
             && let Some((qid, owner, _)) = self.arbiter.quarantine_for_release(id)
         {
             let runtime = target.clone();
+            let binding = envelope.binding.clone();
+            let call = envelope.call_id.clone();
             receipt.cleanup_unconfirmed = self
                 .tasks
                 .spawn(async move {
                     Self::finish_action_cleanup(
                         runtime,
-                        envelope.binding,
+                        binding,
                         owner,
-                        envelope.call_id,
+                        call,
                         Some(qid),
                     )
                     .await
@@ -887,6 +914,7 @@ impl ActionKernel {
                 .unwrap_or_else(|err| Some(format!("input cleanup task failed: {err}")));
         }
 
+        target.settled(&envelope, &geometry, actor_origin, &receipt);
         Ok(receipt)
     }
 

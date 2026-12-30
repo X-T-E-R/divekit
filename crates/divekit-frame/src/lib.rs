@@ -505,21 +505,39 @@ pub struct ZoomCrop {
     pub active_window: Option<WindowInfo>,
 }
 
-/// Fixed-budget pool of undownsampled source frames for same-frame HD zoom.
-/// Normal frames respect [`SOURCE_POOL_MAX_BYTES`] and [`SOURCE_POOL_MAX_SLOTS`];
+/// Pool of undownsampled source frames for same-frame HD zoom.
+/// Defaults to [`SOURCE_POOL_MAX_BYTES`] and [`SOURCE_POOL_MAX_SLOTS`];
 /// one frame larger than the whole byte budget (for example a 6400x3200
 /// virtual desktop) is retained as the sole slot so the current frame stays
 /// available for same-frame crops.
-#[derive(Default)]
 pub struct SourceFramePool {
+    max_slots: usize,
+    max_bytes: usize,
     slots: VecDeque<SourceFrameSlot>,
     total_bytes: usize,
     evicted_ids: Vec<u64>,
 }
 
+impl Default for SourceFramePool {
+    fn default() -> Self {
+        Self::with_limits(SOURCE_POOL_MAX_SLOTS, SOURCE_POOL_MAX_BYTES)
+    }
+}
+
 impl SourceFramePool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Zero disables that limit independently; skip insertion to disable caching.
+    pub fn with_limits(max_slots: usize, max_bytes: usize) -> Self {
+        Self {
+            max_slots,
+            max_bytes,
+            slots: VecDeque::new(),
+            total_bytes: 0,
+            evicted_ids: Vec::new(),
+        }
     }
 
     /// Retain one full-resolution observation. Downsampled rasters and reused
@@ -557,14 +575,17 @@ impl SourceFramePool {
                 index += 1;
             }
         }
-        while self.slots.len() >= SOURCE_POOL_MAX_SLOTS {
+        while self.max_slots != 0 && self.slots.len() >= self.max_slots {
             self.evict_oldest();
         }
         // Normal frames keep the byte budget. A single frame larger than the
         // whole budget is retained as the sole slot: the loop evicts every
         // older frame first, and the next insert evicts it through this same
         // budget check.
-        while self.total_bytes.saturating_add(bytes) > SOURCE_POOL_MAX_BYTES && !self.slots.is_empty() {
+        while self.max_bytes != 0
+            && self.total_bytes.saturating_add(bytes) > self.max_bytes
+            && !self.slots.is_empty()
+        {
             self.evict_oldest();
         }
         self.slots.push_back(SourceFrameSlot {
@@ -1061,6 +1082,60 @@ pub fn resize_rgba_slice(
     })?;
     RgbaImage::from_raw(dst_w, dst_h, dst_buf)
         .ok_or_else(|| format!("resized buffer size mismatch for {dst_w}x{dst_h}"))
+}
+
+/// Crop/scale a mapped RGBA surface without copying its padding into a packed source.
+/// `stride` is in bytes, including padding. Scales directly from full pitched rows;
+/// odd pitches or an unpadded final row require packing only the selected region.
+pub fn resize_rgba_strided(
+    raw: &[u8],
+    (width, height): (u32, u32),
+    stride: usize,
+    crop: Option<(u32, u32, u32, u32)>,
+    dst: (u32, u32),
+    filter: ResizeFilter,
+    known_opaque: bool,
+) -> Result<RgbaImage, String> {
+    let (x, y, w, h) = crop.unwrap_or((0, 0, width, height));
+    let row = (width as usize).checked_mul(4).ok_or("RGBA row overflow")?;
+    if w == 0
+        || h == 0
+        || w > width
+        || h > height
+        || x > width - w
+        || y > height - h
+        || stride < row
+        || stride
+            .checked_mul(height as usize - 1)
+            .and_then(|v| v.checked_add(row))
+            .is_none_or(|end| end > raw.len())
+    {
+        return Err("invalid RGBA dimensions, pitch, buffer or crop".into());
+    }
+    if stride % 4 == 0
+        && let Ok(pitch) = u32::try_from(stride / 4)
+        && stride
+            .checked_mul(height as usize)
+            .is_some_and(|end| end <= raw.len())
+    {
+        return resize_rgba_slice(
+            raw,
+            (pitch, height),
+            Some((x, y, w, h)),
+            dst,
+            filter,
+            known_opaque,
+        );
+    }
+    let mut packed = Vec::with_capacity(w as usize * h as usize * 4);
+    for line in y..y + h {
+        let start = line as usize * stride + x as usize * 4;
+        packed.extend_from_slice(&raw[start..start + w as usize * 4]);
+    }
+    if dst == (w, h) {
+        return RgbaImage::from_raw(w, h, packed).ok_or_else(|| "invalid RGBA crop".into());
+    }
+    resize_rgba_slice(&packed, (w, h), None, dst, filter, known_opaque)
 }
 
 /// Resize an entire RGBA image to `(dst_w, dst_h)` using `fast_image_resize`.
@@ -1697,10 +1772,13 @@ pub fn draw_number_badge(
     let ty = y.clamp(0, (ih - box_h - 1).max(0));
     blend_rgba_rect(image, tx, ty, box_w, box_h, bg);
     for (index, ch) in label.chars().enumerate() {
-        let Some(digit) = ch.to_digit(10) else {
-            continue;
+        let glyph = match ch {
+            '#' => [10, 10, 31, 10, 31, 10, 10],
+            _ => match ch.to_digit(10) {
+                Some(digit) => OVERLAY_DIGITS_5X7[digit as usize],
+                None => continue,
+            },
         };
-        let glyph = OVERLAY_DIGITS_5X7[digit as usize];
         let base_x = tx + 3 + index as i32 * 12;
         for (row, bits) in glyph.iter().enumerate() {
             for col in 0..5 {
@@ -1708,6 +1786,41 @@ pub fn draw_number_badge(
                     blend_rgba_rect(image, base_x + col * 2, ty + 2 + row as i32 * 2, 2, 2, fg);
                 }
             }
+        }
+    }
+}
+
+/// Draw the one-based index into this frame's node list. The list itself is
+/// the #N → node_ref legend. Bounds and ROI must use the same pixel space.
+pub fn draw_node_badges(
+    image: &mut RgbaImage,
+    roi: Rect,
+    nodes: &[divekit_contract::AxNodeSummary],
+) {
+    for (index, node) in nodes.iter().enumerate() {
+        let Some(bounds) = node.bounds else { continue };
+        let axis = |start: i32, size: u32, origin: i32, length: u32, pixels: u32| {
+            let left = i64::from(start) - i64::from(origin);
+            let right = (left + i64::from(size)).min(i64::from(length));
+            let left = left.max(0);
+            (left < right).then(|| {
+                ((left + right - 1) as f64 * 0.5 * f64::from(pixels.saturating_sub(1))
+                    / f64::from(length.saturating_sub(1).max(1)))
+                .round() as i32
+            })
+        };
+        if let (Some(x), Some(y)) = (
+            axis(bounds.x, bounds.width, roi.x, roi.width, image.width()),
+            axis(bounds.y, bounds.height, roi.y, roi.height, image.height()),
+        ) {
+            draw_number_badge(
+                image,
+                x,
+                y,
+                &format!("#{}", index + 1),
+                [24, 24, 22, 220],
+                [246, 244, 239, 255],
+            );
         }
     }
 }
@@ -2294,6 +2407,46 @@ mod tests {
             pool.get(1),
             Err(SourceFrameError::Evicted { observation_id: 1 })
         ));
+    }
+
+    #[test]
+    fn tuning_pool_and_stride() {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        for (slots, bytes, kept) in [(0, 0, 18), (2, 0, 2), (0, 32, 2), (3, 31, 1)] {
+            let mut pool = SourceFramePool::with_limits(slots, bytes);
+            for id in 1..=18 {
+                pool.insert(&solid_observation(id, bounds, 1), id).unwrap();
+            }
+            assert_eq!(pool.len(), kept);
+            assert_eq!(pool.total_bytes(), 16 * kept);
+        }
+        let raw = [
+            1, 2, 3, 255, 4, 5, 6, 255, 99, 99, 99, 99, 7, 8, 9, 255, 10, 11, 12, 255, 99, 99, 99,
+            99,
+        ];
+        let resize = |len| {
+            resize_rgba_strided(
+                &raw[..len],
+                (2, 2),
+                12,
+                Some((1, 0, 1, 2)),
+                (1, 2),
+                ResizeFilter::FastBilinear,
+                false,
+            )
+        };
+        for len in [20, 24] {
+            assert_eq!(
+                resize(len).unwrap().into_raw(),
+                [4, 5, 6, 255, 10, 11, 12, 255]
+            );
+        }
+        assert!(resize(19).is_err());
     }
 
     #[test]

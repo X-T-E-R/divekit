@@ -545,6 +545,7 @@ async fn rfb_adapter_real_loopback_connect_observe_act_stream_and_takeover() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
         )
         .await
@@ -766,6 +767,7 @@ async fn android_adapter_enforces_tier_s_vision_guard_and_zero_argv_pairing() {
                 max_size: None,
                 roi: None,
                 include_accessibility: true,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -794,6 +796,7 @@ async fn android_adapter_enforces_tier_s_vision_guard_and_zero_argv_pairing() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -1151,6 +1154,7 @@ async fn r1_f01_cross_target_release_isolation_and_inflight_drag_takeover_abort(
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -1898,6 +1902,7 @@ async fn r1_s01_s04_f06_partial_frame_unsaved_refresh_route_identity_and_pair_de
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2091,6 +2096,7 @@ async fn r1_s03_f05_android_ambiguous_auto_dynamic_codecs_and_h264_config_recove
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -2782,6 +2788,7 @@ async fn r1_s05_f07_f08_uu_coords_execution_mode_and_control_semantics() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -3036,6 +3043,7 @@ async fn r1_b09_trusted_host_human_panel_act_under_manual_lock_and_estop() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
         )
         .await
@@ -3259,6 +3267,7 @@ async fn r2_s01_s03_b09_alias_and_canonical_share_single_physical_domain() {
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -3455,6 +3464,7 @@ async fn r2_f01_b09_nonblocking_rfb_connect_release_takeover_abort_and_pve_qga_a
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -4282,6 +4292,7 @@ async fn r2_delta_s03_b09_phone_auto_second_connect_preserves_canonical_domain_a
                 max_size: None,
                 roi: None,
                 include_accessibility: false,
+                overlay: None,
             },
         )
         .await
@@ -4802,6 +4813,7 @@ async fn r2_delta_f03_coalescing_static_jpeg_to_rect_no_linear_latency() {
                         max_size: None,
                         roi: None,
                         include_accessibility: false,
+                        overlay: None,
                     },
                     CancellationToken::new(),
                 )
@@ -4948,6 +4960,7 @@ async fn r2_delta_f03_delayed_observe_switch_to_rect_never_leaks_stale_jpeg_fram
                     max_size: None,
                     roi: None,
                     include_accessibility: false,
+                    overlay: None,
                 },
                 CancellationToken::new(),
             )
@@ -4972,6 +4985,7 @@ async fn r2_delta_f03_delayed_observe_switch_to_rect_never_leaks_stale_jpeg_fram
                     max_size: None,
                     roi: None,
                     include_accessibility: false,
+                    overlay: None,
                 },
                 CancellationToken::new(),
             )
@@ -5066,6 +5080,7 @@ async fn r2_delta_f03_delayed_observe_switch_to_rect_never_leaks_stale_jpeg_fram
                         max_size: None,
                         roi: None,
                         include_accessibility: false,
+                        overlay: None,
                     },
                     CancellationToken::new(),
                 )

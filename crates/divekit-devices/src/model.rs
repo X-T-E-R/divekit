@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 pub use divekit_core::model::*;
+pub use divekit_contract::runtime_event::ActionTraceStep;
+pub type ActionTraceEvent = divekit_contract::runtime_event::ActionTraceEvent<Binding>;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -326,6 +328,11 @@ pub struct ControlTransitionReceipt {
     pub emergency_latched: bool,
     pub emergency_epoch: u64,
     pub revoked_epoch: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_owners: Vec<String>,
+    /// Control socket owning this DOWN; pair explicit UP with the same socket ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture_connection: Option<u64>,
     pub released_adapters: Vec<String>,
     /// Adapters whose held-input cleanup failed or timed out during this transition (H3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

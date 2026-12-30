@@ -21,7 +21,7 @@ pub use arbiter::{
     AcquiredDomainLease, ActorOrigin, ArbiterCancelToken, ArbiterError, ControlHolder, ControlKind,
     ControlPolicy, ControlState, DomainAccess, DomainArbiter, DomainConflict, DomainReservation,
     DomainRevocationEvent, PhysicalDomainKey, ReservationReceipt, RevokedGrantSummary,
-    UnifiedDomainArbiter, canonical_domains_for_target, canonicalize_target_key,
+    SoftResumePolicy, UnifiedDomainArbiter, canonical_domains_for_target, canonicalize_target_key,
     normalize_domain_reservations, strip_prefix_ascii_ci,
 };
 pub use authority::{ClientIdentity, ExecutionEpoch, GrantId, GrantOwner, InputDomain, LeaseToken, ProposalOrigin};

@@ -7,6 +7,11 @@ license = "MIT"
 repository = "https://github.com/xa11y/xa11y"
 description = "Windows accessibility backend for xa11y (UI Automation)"
 
+[features]
+default = ["physical-input", "capture"]
+physical-input = ["windows/Win32_UI_Input_KeyboardAndMouse"]
+capture = []
+
 [dependencies]
 xa11y-core = { path = "../xa11y-core", version = "=0.16.4", default-features = false }
 serde_json = "1"
@@ -15,7 +20,6 @@ serde_json = "1"
 rayon = "1"
 windows = { version = "0.101", features = [
     "Win32_UI_Accessibility",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

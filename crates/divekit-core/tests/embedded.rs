@@ -116,13 +116,32 @@ impl Host for Receiver {
     fn preflight(&self, steps: &[ActionStep]) -> Result<(), DeviceError> {
         if steps
             .iter()
-            .any(|s| !matches!(s, ActionStep::Move { .. } | ActionStep::KeyDown { .. }))
+            .any(|s| !matches!(s, ActionStep::Move { .. } | ActionStep::KeyDown { .. }) && s.ref_id().is_none())
         {
             return Err(DeviceError::UnsupportedCapability {
                 capability: "unsupported native step".into(),
             });
         }
         Ok(())
+    }
+    async fn execute_with_refs(
+        &self,
+        geometry: &TargetGeometry,
+        steps: &[ActionStep],
+        fence: &WriteFence,
+        cancel: CancellationToken,
+    ) -> AdapterStepOutcome {
+        assert!(fence.verify_live().is_ok());
+        let mut resolved = steps.to_vec();
+        for step in &mut resolved {
+            if let Some(id) = step.ref_id() {
+                let Ok(x) = id.parse::<u32>() else {
+                    return AdapterStepOutcome::rejected("stale_ref", id);
+                };
+                *step = movement(x as f64, 0.);
+            }
+        }
+        self.execute(geometry, &resolved, fence, cancel).await
     }
     async fn execute(
         &self,
@@ -430,4 +449,190 @@ async fn split_failed_release_quarantines_until_host_confirms() {
         1
     );
     assert_eq!(host.writes.lock().len(), 2);
+}
+
+#[test]
+fn tuning_defaults_and_no_runtime() {
+    assert!(divekit_screen_wire::ScreenControlPolicy::default().last_actor_wins);
+    assert!(divekit_contract::ControlPolicy::default().last_actor_wins);
+    let host = Receiver::new();
+    let session = host.attach("a", Arc::default());
+    let req = Action::new_direct(
+        "runtime",
+        CoordinateMode::TargetPixels,
+        vec![movement(1., 1.)],
+    );
+    let err = std::pin::pin!(session.act_target(req.clone(), cancel()))
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    assert!(
+        matches!(err, std::task::Poll::Ready(Err(e)) if e.to_string().contains("Tokio runtime"))
+    );
+    assert!(host.writes.lock().is_empty());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(session.act_target(req, cancel()))
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    assert!(host.pixels.lock().is_empty());
+}
+
+#[tokio::test]
+async fn tuning_geometry_aba_inflight_and_direct() {
+    let host = Receiver::new();
+    let s = host.attach("a", Arc::default());
+    let shot = s.observe(Default::default(), cancel()).await.unwrap();
+    let mut next = geometry();
+    next.rev = 99;
+    assert_eq!(s.update_geometry(next.clone()), shot.frame_ref.binding);
+    let req = |id| Action::new_direct(id, CoordinateMode::TargetPixels, vec![movement(2., 3.)]);
+    assert_eq!(
+        s.act(&shot, req("still-live"), cancel())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    next.origin_px.0 += 1;
+    let new = s.update_geometry(next.clone());
+    assert!(new.connection_generation > shot.frame_ref.binding.connection_generation);
+    assert_eq!(
+        s.act(&shot, req("old"), cancel())
+            .await
+            .unwrap()
+            .0
+            .error_code
+            .as_deref(),
+        Some("stale_observation")
+    );
+    *host.geometry.lock() = next;
+    let fresh = s.observe(Default::default(), cancel()).await.unwrap();
+    let (tx, started) = oneshot::channel();
+    let (release, rx) = oneshot::channel();
+    *host.delay.lock() = Some((tx, rx));
+    let slow = Arc::clone(&s);
+    let delayed = tokio::spawn(async move { slow.observe(Default::default(), cancel()).await });
+    started.await.unwrap();
+    s.invalidate_target();
+    release.send(()).unwrap();
+    assert!(matches!(
+        delayed.await.unwrap(),
+        Err(DeviceError::StaleObservation { .. })
+    ));
+    assert_eq!(
+        s.act(&fresh, req("rebuilt"), cancel())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        0
+    );
+    assert_eq!(
+        s.act_target(req("direct"), cancel())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    assert_eq!(host.writes.lock().len(), 2);
+    assert_eq!(host.next.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn tuning_raw_refs_and_split_history() {
+    let host = Receiver::new();
+    let attach = |refs, receipts| {
+        Session::attach_with_capacity(
+            host.clone(),
+            Arc::default(),
+            PhysicalDomainKey::Local,
+            "panel",
+            "a",
+            Some(geometry()),
+            SessionCapacity {
+                capacity: 1,
+                frame_refs: refs,
+                receipts,
+            },
+        )
+    };
+    let s = attach(None, Some(2));
+    let first = s.observe(Default::default(), cancel()).await.unwrap();
+    let step = |id: &str, text: &str| ActionStep::TypeRef {
+        ref_id: id.into(),
+        text: text.into(),
+        submit: false,
+    };
+    let action = |steps| Action::new_direct("r", CoordinateMode::TargetPixels, steps);
+    let a = action(vec![step("2", "xyz")]);
+    assert_eq!(
+        s.act(&first, a.clone(), cancel())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    s.observe(Default::default(), cancel()).await.unwrap();
+    assert_eq!(
+        s.act(&first, target("old"), cancel())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        0
+    );
+    assert_eq!(
+        s.act_target(target("other"), cancel())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        1
+    );
+    assert!(s.act(&first, a, cancel()).await.unwrap().0.deduplicated);
+    for changed in [
+        step("02", "xyz"),
+        step("2", "abc"),
+        ActionStep::ClickRef {
+            ref_id: "2".into(),
+            button: divekit_contract::MouseButton::Left,
+            count: 1,
+            modifiers: vec![],
+        },
+    ] {
+        assert!(matches!(
+            s.act(&first, action(vec![changed]), cancel()).await,
+            Err(DeviceError::CallIdPayloadMismatch { .. })
+        ));
+    }
+    assert_eq!(*host.writes.lock(), [movement(2., 0.), movement(1., 2.)]);
+    let s = attach(Some(0), Some(0));
+    let shot = s.observe(Default::default(), cancel()).await.unwrap();
+    assert_eq!(
+        s.act(&shot, target("x"), cancel())
+            .await
+            .unwrap()
+            .0
+            .completed_steps,
+        0
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            s.act_target(action(vec![step("3", "")]), cancel())
+                .await
+                .unwrap()
+                .0
+                .completed_steps,
+            1
+        );
+    }
+    assert_eq!(host.writes.lock().len(), 4);
 }

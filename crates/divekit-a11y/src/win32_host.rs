@@ -14,6 +14,7 @@ use xa11y_core::{Element, ElementData, Error as A11yError, NodeIdentity, Provide
 use xa11y_windows::WindowsProvider;
 
 use crate::resolve::{AuthorizedRef, ResolveError, SavedRef, SavedRefResolver, resolve_saved_ref_for_action};
+#[cfg(feature = "capture")]
 use crate::win32_capture::{FrameGeometry, capture_output_covered_by, crop_bgra, screenshot_window_via_wgc_checked};
 use crate::win32_uia_bridge::{BridgeError, Win32UiaBridge, is_native_edit_class};
 
@@ -108,6 +109,20 @@ impl Win32AutomationHost {
             .map_err(|error| format!("Element::capture(handle={window_hwnd:#x}) failed: {error}"))
     }
 
+    /// Capture and index once. Call `saved_ref` for each desired node index.
+    pub fn snapshot_window_indexed(
+        &self,
+        window: crate::WindowKey,
+        options: &CaptureOptions,
+    ) -> Result<crate::WindowSnapshot, ResolveError> {
+        let crate::NativeWindow::Win32 { hwnd } = window.native else {
+            return Err(ResolveError::Backend("Win32 host requires an HWND".into()));
+        };
+        let root = self.window_root(hwnd).map_err(ResolveError::Backend)?;
+        let root = Element::new(root, Arc::clone(&self.provider) as Arc<dyn Provider>);
+        crate::WindowSnapshot::capture(window, &root, options)
+    }
+
     /// Captures a `SavedRef` for `element` and proves uniqueness over one
     /// complete observation of `window_hwnd`.
     pub fn capture_saved_ref(
@@ -135,12 +150,18 @@ impl Win32AutomationHost {
             approval_token,
         };
         let predicate = saved.predicate();
-        let matches = self
-            .snapshot_window(window_hwnd)?
+        let snapshot = self.snapshot_window_bounded(
+            window_hwnd,
+            &CaptureOptions::new()
+                .max_depth(SNAPSHOT_MAX_DEPTH)
+                .max_nodes(SNAPSHOT_MAX_ELEMENTS),
+        )?;
+        let matches = snapshot
+            .nodes
             .iter()
-            .filter(|candidate| predicate.matches(candidate))
+            .filter(|candidate| predicate.matches(candidate.data()))
             .count();
-        saved.capture_proof_unique = matches == 1;
+        saved.capture_proof_unique = matches == 1 && crate::snapshot::complete(&snapshot);
         Ok((saved, matches))
     }
 
@@ -175,6 +196,7 @@ impl SavedRefResolver for Win32AutomationHost {
 
 /// Raw BGRA frame returned by the production WGC/DXGI capture host.
 #[derive(Clone, Debug)]
+#[cfg(feature = "capture")]
 pub struct CapturedBgraFrame {
     pub bgra: Vec<u8>,
     pub width: u32,
@@ -185,8 +207,10 @@ pub struct CapturedBgraFrame {
 /// Production WGC (hardware + WARP) and DXGI Desktop Duplication capture host
 /// backing `deskdive`'s `WindowCaptureExtensions` ladder.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg(feature = "capture")]
 pub struct WgcDxgiCaptureHost;
 
+#[cfg(feature = "capture")]
 impl WgcDxgiCaptureHost {
     /// Captures a fullscreen window via DXGI Desktop Duplication when the window
     /// covers one monitor cleanly, returning `Ok(None)` so non-fullscreen

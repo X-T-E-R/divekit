@@ -111,6 +111,7 @@ pub enum ObserveOverlay {
     #[default]
     None,
     Grid,
+    Numbered,
 }
 
 /// Options controlling `observe(binding, options)`.
@@ -131,6 +132,8 @@ pub struct ObserveOptions {
     /// Explicit opt-in accessibility query (never implicitly enabled).
     #[serde(default)]
     pub include_accessibility: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<ObserveOverlay>,
 }
 
 impl Default for ObserveOptions {
@@ -142,6 +145,7 @@ impl Default for ObserveOptions {
             max_size: None,
             roi: None,
             include_accessibility: false,
+            overlay: None,
         }
     }
 }
@@ -359,6 +363,22 @@ pub struct PasteReference {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionStep {
+    /// An opaque host-issued object reference, not a cached screen position.
+    ClickRef {
+        ref_id: String,
+        #[serde(default = "default_left_button")]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        count: u8,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    TypeRef {
+        ref_id: String,
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
     Click {
         x: f64,
         y: f64,
@@ -463,8 +483,21 @@ pub enum ActionStep {
 }
 
 impl ActionStep {
+    pub fn ref_id(&self) -> Option<&str> {
+        match self {
+            Self::ClickRef { ref_id, .. } | Self::TypeRef { ref_id, .. } => Some(ref_id),
+            _ => None,
+        }
+    }
+
     fn check_device_support(&self, kind: DeviceKind) -> Result<(), (&'static str, String)> {
         use ActionStep::*;
+        if self.ref_id().is_some() {
+            return Err((
+                "unsupported_step",
+                "device adapter has no semantic resolver".into(),
+            ));
+        }
         if matches!(self, Click { count: 0, .. }) && kind != DeviceKind::LocalDisplay {
             return Err((
                 "invalid_input",
@@ -514,7 +547,14 @@ impl ActionStep {
             Ok(())
         };
         match self {
-            Self::Click { modifiers, .. } if modifiers.iter().any(|key| key.trim().is_empty()) => {
+            Self::ClickRef { ref_id, .. } | Self::TypeRef { ref_id, .. }
+                if ref_id.trim().is_empty() =>
+            {
+                return Err("empty ref_id".into());
+            }
+            Self::Click { modifiers, .. } | Self::ClickRef { modifiers, .. }
+                if modifiers.iter().any(|key| key.trim().is_empty()) =>
+            {
                 return Err("empty click modifier".into());
             }
             Self::Scroll {
@@ -650,7 +690,7 @@ impl ActionEnvelope {
                     "shell is not currently usable".into(),
                 ));
             }
-            if let ActionStep::Type { text, .. } = step
+            if let ActionStep::Type { text, .. } | ActionStep::TypeRef { text, .. } = step
                 && !text.is_ascii()
                 && let Some(reason) = caps.blocked_by.get("text_unicode")
             {

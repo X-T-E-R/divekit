@@ -611,6 +611,7 @@ async fn discover_targets_reports_screen_off_when_asleep_and_clear_when_awake() 
                 max_size: None,
                 roi: None,
                 include_accessibility: true,
+                overlay: None,
             },
             CancellationToken::new(),
         )
@@ -644,6 +645,7 @@ async fn discover_targets_reports_screen_off_when_asleep_and_clear_when_awake() 
                 max_size: None,
                 roi: None,
                 include_accessibility: true,
+                overlay: None,
             },
             CancellationToken::new(),
         )

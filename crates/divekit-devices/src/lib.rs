@@ -57,13 +57,13 @@ pub use host::{
 };
 #[cfg(feature = "ipc")]
 pub use ipc::{
-    CAP_ACT_ORIGIN_V1, CAP_ACT_TRISTATE_V1, CAP_CONTROL_HUMAN_PREEMPT_V1, CAP_DRAIN_V1, CAP_GESTURE_EOF_V1,
+    CAP_ACTION_TRACE_V1, CAP_BOUND_GESTURE_V1, CAP_ACT_ORIGIN_V1, CAP_ACT_TRISTATE_V1, CAP_CONTROL_HUMAN_PREEMPT_V1, CAP_DRAIN_V1, CAP_GESTURE_EOF_V1,
     CAP_LEASE_RECEIPT_V1, DEFAULT_DEVICE_CAPABILITIES, DEVICE_IPC_TIMEOUT, DeviceHandshakeAck, DeviceIpcClient,
     DeviceIpcRequest, DeviceIpcResponse, DeviceIpcServer, DeviceIpcWireRequest, WireScreenStreamFrame,
     default_device_ipc_endpoint, device_endpoint_for_main, dispatch_oneshot,
 };
 pub use model::{
-    ActionEnvelope, ActionReceipt, ActionStep, ActorOrigin, Binding, CapabilityState, CatalogScope,
+    ActionEnvelope, ActionReceipt, ActionStep, ActionTraceEvent, ActionTraceStep, ActorOrigin, Binding, CapabilityState, CatalogScope,
     CleanupUnconfirmedInfo, ConnectionPhase, ConnectionState, ControlHolder, ControlKind,
     ControlPolicy, ControlState, ControlTransitionReceipt, CoordinateMode,
     DEVICE_IPC_PROTOCOL_VERSION, DeliveryStatus, DeviceError, DeviceKind, DeviceLease,

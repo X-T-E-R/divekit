@@ -3,7 +3,7 @@ use crate::{
     AdapterStepOutcome, Binding, CancellationToken, CapabilityState, CoordinateMode, DeviceError,
     DomainArbiter, FrameRef, ObserveOptions, ObservedFrame, PhysicalDomainKey, Rect,
     TargetGeometry, UnifiedDomainArbiter, WriteFence,
-    capture::{CaptureHistory, EvidenceBaseline},
+    capture::{CaptureHistory, EvidenceBaseline, GeometrySignature},
     execution::{ActionKernel, ActionTarget, Dispatch, TargetView},
 };
 use parking_lot::Mutex;
@@ -32,6 +32,21 @@ pub trait Host: Send + Sync + 'static {
         fence: &WriteFence,
         cancel: CancellationToken,
     ) -> impl Future<Output = AdapterStepOutcome> + Send;
+    /// Called instead of `execute` for a batch containing refs, after dedup and
+    /// lease acquisition. Check all refs before writing, then resolve each live
+    /// object at its write point. Non-ref steps already use content-local pixels.
+    fn execute_with_refs(
+        &self,
+        _geometry: &TargetGeometry,
+        _steps: &[ActionStep],
+        _fence: &WriteFence,
+        _cancel: CancellationToken,
+    ) -> impl Future<Output = AdapterStepOutcome> + Send {
+        std::future::ready(AdapterStepOutcome::rejected(
+            "unsupported_capability",
+            "host does not resolve semantic references",
+        ))
+    }
     /// Release only inputs held by this owner, in place, under the same input lock.
     fn release_inputs_for_owner(
         &self,
@@ -65,6 +80,18 @@ pub struct Action {
 }
 
 impl Action {
+    /// Direct target input, without pre- or post-capture.
+    pub fn new_direct(
+        call_id: impl Into<String>,
+        coordinate_mode: CoordinateMode,
+        steps: Vec<ActionStep>,
+    ) -> Self {
+        Self {
+            observe_after: false,
+            ..Self::new(call_id, coordinate_mode, steps)
+        }
+    }
+
     pub fn new(
         call_id: impl Into<String>,
         coordinate_mode: CoordinateMode,
@@ -80,7 +107,18 @@ impl Action {
     }
 }
 
+/// Each override inherits `capacity` when absent (legacy 0 = unlimited).
+/// Some(0) disables retention; positive values bound the respective history.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SessionCapacity {
+    pub capacity: usize,
+    pub frame_refs: Option<usize>,
+    pub receipts: Option<usize>,
+}
+
 struct State {
+    generation: u64,
+    invalidated: CancellationToken,
     geometry: Option<TargetGeometry>,
     captures: CaptureHistory,
     next_capture: u64,
@@ -92,7 +130,7 @@ struct Attached<H> {
     key: String,
     owner: String,
     domain: PhysicalDomainKey,
-    capacity: usize,
+    capacity: Option<usize>,
     kernel: ActionKernel,
     state: Mutex<State>,
 }
@@ -112,9 +150,33 @@ impl<H: Host> Session<H> {
         domain: PhysicalDomainKey,
         key: impl Into<String>,
         owner: impl Into<String>,
-        mut geometry: Option<TargetGeometry>,
+        geometry: Option<TargetGeometry>,
         capacity: usize,
     ) -> Self {
+        Self::attach_with_capacity(
+            host,
+            arbiter,
+            domain,
+            key,
+            owner,
+            geometry,
+            SessionCapacity {
+                capacity,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn attach_with_capacity(
+        host: Arc<H>,
+        arbiter: Arc<UnifiedDomainArbiter>,
+        domain: PhysicalDomainKey,
+        key: impl Into<String>,
+        owner: impl Into<String>,
+        mut geometry: Option<TargetGeometry>,
+        limits: SessionCapacity,
+    ) -> Self {
+        let inherited = (limits.capacity != 0).then_some(limits.capacity);
         if let Some(g) = &mut geometry {
             g.rev = g.rev.max(1);
         }
@@ -123,15 +185,55 @@ impl<H: Host> Session<H> {
             domain,
             key: key.into(),
             owner: owner.into(),
-            capacity,
-            kernel: ActionKernel::new(Uuid::new_v4(), arbiter, capacity),
+            capacity: limits.frame_refs.or(inherited),
+            kernel: ActionKernel::with_receipt_limit(
+                Uuid::new_v4(),
+                arbiter,
+                limits.receipts.or(inherited),
+            ),
             state: Mutex::new(State {
+                generation: 1,
+                invalidated: CancellationToken::new(),
                 geometry,
                 captures: CaptureHistory::default(),
                 next_capture: 0,
                 pending_release: None,
             }),
         }))
+    }
+
+    /// Ignore encoder-only changes (including a caller's revision counter).
+    pub fn update_geometry(&self, geometry: TargetGeometry) -> Binding {
+        self.advance_target(Some(geometry))
+    }
+
+    /// Recreated surface, graphics session switch or migration, even at identical
+    /// dimensions. Retain live geometry for direct input; revoke old frame tickets.
+    pub fn invalidate_target(&self) -> Binding {
+        self.advance_target(None)
+    }
+
+    fn advance_target(&self, geometry: Option<TargetGeometry>) -> Binding {
+        let mut state = self.0.state.lock();
+        if let Some(mut next) = geometry {
+            if state
+                .geometry
+                .as_ref()
+                .is_some_and(|g| GeometrySignature::matches(g, &next))
+            {
+                return self.0.binding(&state);
+            }
+            next.rev = state
+                .geometry
+                .as_ref()
+                .map_or(1, |g| g.rev.saturating_add(1));
+            state.geometry = Some(next);
+        }
+        state.generation += 1;
+        state.captures = CaptureHistory::default();
+        state.invalidated.cancel();
+        state.invalidated = CancellationToken::new();
+        self.0.binding(&state)
     }
 
     pub async fn observe(
@@ -238,7 +340,7 @@ impl<H: Host> Attached<H> {
         Binding {
             runtime_instance: self.kernel.runtime_instance,
             key: self.key.clone(),
-            connection_generation: 1,
+            connection_generation: state.generation,
             geometry_rev: state.geometry.as_ref().map_or(0, |g| g.rev),
         }
     }
@@ -259,6 +361,8 @@ impl<H: Host> Attached<H> {
                 reason: "capture cancelled".into(),
             });
         }
+        let mut options = options;
+        options.include_accessibility |= options.overlay == Some(crate::ObserveOverlay::Numbered);
         let mut output = self.host.capture(&options, cancel).await?;
         if let Some(evidence) = evidence {
             output.verify_evidence(evidence)?;
@@ -288,11 +392,20 @@ impl<H: Host> Attached<H> {
             });
         }
         let mut state = self.state.lock();
+        if state.generation != ticket.connection_generation {
+            return Err(DeviceError::StaleObservation {
+                reason: "target changed during capture".into(),
+            });
+        }
         let State {
             geometry, captures, ..
         } = &mut *state;
         let committed =
-            captures.commit(geometry, ticket, seq, &mut output, &options, self.capacity)?;
+            captures.commit_with_limit(geometry, ticket, seq, &mut output, &options, self.capacity)?;
+        if committed.changed {
+            state.invalidated.cancel();
+            state.invalidated = CancellationToken::new();
+        }
         Ok(output.into_frame(committed.frame_ref, &options))
     }
 }
@@ -306,7 +419,7 @@ impl<H: Host> ActionTarget for Arc<Attached<H>> {
         let caps = self.host.capabilities();
         let state = self.state.lock();
         Ok(TargetView {
-            generation: 1,
+            generation: state.generation,
             geometry: state.geometry.clone(),
             caps,
             kind: None,
@@ -331,10 +444,46 @@ impl<H: Host> ActionTarget for Arc<Attached<H>> {
         if let Err(err) = batch.fence.verify_live() {
             return AdapterStepOutcome::rejected(err.code(), err.to_string());
         }
-        let outcome = self
-            .host
-            .execute(batch.geometry, batch.native, batch.fence, batch.cancel)
-            .await;
+        let invalidated = {
+            let state = self.state.lock();
+            if self.binding(&state) != batch.envelope.binding {
+                return AdapterStepOutcome::rejected(
+                    "stale_observation",
+                    "target changed before dispatch",
+                );
+            }
+            state.invalidated.clone()
+        };
+        let execute = async {
+            if batch.native.iter().any(|step| step.ref_id().is_some()) {
+                self.host
+                    .execute_with_refs(
+                        batch.geometry,
+                        batch.native,
+                        batch.fence,
+                        batch.cancel.clone(),
+                    )
+                    .await
+            } else {
+                self.host
+                    .execute(
+                        batch.geometry,
+                        batch.native,
+                        batch.fence,
+                        batch.cancel.clone(),
+                    )
+                    .await
+            }
+        };
+        tokio::pin!(execute);
+        let outcome = tokio::select! {
+            biased;
+            _ = invalidated.cancelled() => {
+                batch.cancel.cancel();
+                execute.await
+            }
+            outcome = &mut execute => outcome,
+        };
         if let AdapterStepOutcome::Executed { completed_steps } = outcome
             && completed_steps != batch.native.len()
         {

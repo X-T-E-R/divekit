@@ -156,7 +156,7 @@ impl<'a> Win32UiaBridge<'a> {
         if hwnd == 0 {
             return Ok(());
         }
-        Ok(check_uipi_hwnd(HWND(hwnd as *mut core::ffi::c_void), operation)?)
+        Ok(check_uipi_hwnd(hwnd, operation)?)
     }
 
     /// Verifies that `target`'s host window belongs to `target.window_hwnd`
@@ -438,7 +438,9 @@ impl SavedRefResolver for Win32UiaBridge<'_> {
                 Err(error) => return Err(map_provider_error_for_resolve(error)),
             }
             if depth >= MAX_WALK_DEPTH {
-                continue;
+                return Err(ResolveError::UnprovenCapture(format!(
+                    "window {window_hwnd:#x} walk incomplete at depth {depth}"
+                )));
             }
             let children = self
                 .0

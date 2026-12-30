@@ -7154,6 +7154,7 @@ async fn v2_ipc_human_preempt_capability_wire_format_and_roundtrip() {
         .await
         .expect("trusted human_preempt_begin");
     assert!(begin_rec.revoked_epoch > agent_lease.epoch);
+    assert_eq!(begin_rec.revoked_owners, ["agent-ipc"]);
     assert!(
         rt.arbiter()
             .has_active_human_gesture(&PhysicalDomainKey::Local)
@@ -7970,4 +7971,184 @@ async fn v2_r6_01_live_handshake_timeout_and_attached_write_lost_receipt() {
     ));
     attached.dispose().await;
     assert!(file.exists());
+}
+
+#[tokio::test]
+async fn tuning_ipc_pin_trace_and_aba_eof() {
+    use divekit_devices::ActionTraceStep;
+    let rt = DeviceRuntime::new_in_memory();
+    let monitor = |x| MonitorInfo {
+        id: format!("screen-{x}"),
+        bounds: Rect {
+            x,
+            y: 0,
+            width: 101,
+            height: 81,
+        },
+        scale_factor: 1.0,
+        primary: x == 0,
+        work_area: None,
+    };
+    let receiver = Arc::new(FakeDesktop::with_monitors(vec![monitor(0), monitor(101)]).unwrap());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(receiver.clone())));
+    rt.refresh_all(CancellationToken::new()).await;
+    let pipe = test_pipe("tuning");
+    let stop = CancellationToken::new();
+    let server = DeviceIpcServer::new(pipe.clone(), rt.clone(), stop.clone());
+    let token = server.host_control_token().to_owned();
+    let task = server.spawn().unwrap();
+    let panel = || DeviceIpcClient::new(pipe.clone()).with_host_token(token.clone());
+    let old = panel();
+    let current = panel();
+    let observer = panel();
+    let clone = observer.clone();
+    let ack = observer
+        .handshake("preview", vec![divekit_devices::CAP_ACTION_TRACE_V1.into()])
+        .await
+        .unwrap();
+    assert_eq!(clone.pinned_instance(), Some(ack.runtime_instance));
+    let stale = panel().with_runtime_instance(Uuid::new_v4());
+    let target = "local:primary";
+    let binding = rt.current_binding(target).unwrap();
+    assert!(matches!(
+        stale.snapshot(CatalogScope::default()).await,
+        Err(DeviceError::StaleObservation { .. })
+    ));
+    assert!(matches!(
+        stale.watch(0, CatalogScope::default()).await,
+        Err(DeviceError::StaleObservation { .. })
+    ));
+    assert!(matches!(
+        stale
+            .subscribe_screen(binding.clone(), ScreenOffer::default())
+            .await,
+        Err(DeviceError::StaleObservation { .. })
+    ));
+    assert!(matches!(
+        stale.human_preempt_begin(target, "p", "stale", None).await,
+        Err(DeviceError::StaleObservation { .. })
+    ));
+    assert!(
+        !rt.arbiter()
+            .has_active_human_gesture(&PhysicalDomainKey::Local)
+    );
+    let mut traces = observer.watch_actions(binding.clone()).await.unwrap();
+    let (first, a1) = old
+        .subscribe_screen_for_session(binding.clone(), ScreenOffer::default(), Some("p".into()))
+        .await
+        .unwrap();
+    let first_down = old
+        .human_preempt_on_screen(&first, "p", "old", None)
+        .await
+        .unwrap();
+    let press =
+        |owner, key: &str| local_input(&rt, owner, "down", ActionStep::KeyDown { key: key.into() });
+    old.act_with_origin(press("old", "w"), ActorOrigin::Human)
+        .await
+        .unwrap();
+    assert_eq!(receiver.held_keys(), ["w"]);
+    let (second, b) = old
+        .subscribe_screen_for_session(
+            rt.current_binding("local:monitor-1").unwrap(),
+            ScreenOffer::default(),
+            Some("p".into()),
+        )
+        .await
+        .unwrap();
+    assert_ne!(first.binding.key, second.binding.key);
+    let (third, a2) = current
+        .subscribe_screen_for_session(binding.clone(), ScreenOffer::default(), Some("p".into()))
+        .await
+        .unwrap();
+    assert_eq!(first.epoch, third.epoch);
+    assert_ne!(first.subscription_id, third.subscription_id);
+    let new_down = current
+        .human_preempt_on_screen(&third, "p", "new", None)
+        .await
+        .unwrap();
+    assert_ne!(new_down.gesture_connection, first_down.gesture_connection);
+    current
+        .act_with_origin(press("new", "z"), ActorOrigin::Human)
+        .await
+        .unwrap();
+    assert!(receiver.held_keys().contains(&"w".to_string()));
+    assert!(receiver.held_keys().contains(&"z".to_string()));
+    drop((a1, b));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while rt.screen_hub().subscriber_count(target) != 1
+            || rt.screen_hub().subscriber_count(&second.binding.key) != 0
+            || receiver.held_keys().len() != 1
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let late = old.human_gesture_end(target, "p", None).await.unwrap();
+    assert!(late.revoked_owners.is_empty());
+    assert!(matches!(
+        old.human_preempt_on_screen(&first, "p", "obsolete", None).await,
+        Err(DeviceError::StaleObservation { .. })
+    ));
+    drop(old);
+    assert_eq!(receiver.held_keys(), ["z"]);
+    drop(a2);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !receiver.held_keys().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !rt.arbiter()
+            .has_active_human_gesture(&PhysicalDomainKey::Local)
+    );
+    let mut writer = local_input(
+        &rt,
+        "writer",
+        "secret-id",
+        ActionStep::Move { x: 500., y: 250. },
+    );
+    writer.steps.push(ActionStep::Type {
+        text: "secret-value".into(),
+        submit: false,
+    });
+    writer.override_human_takeover = Some(true);
+    let agent = DeviceIpcClient::new(pipe.clone());
+    agent
+        .observe(target, ObserveOptions::default())
+        .await
+        .unwrap();
+    let receipt = agent.act(writer.clone()).await.unwrap();
+    assert_eq!(receipt.completed_steps, 2, "{receipt:?}");
+    assert!(agent.act(writer).await.unwrap().deduplicated);
+    let event = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = traces.recv().await.unwrap();
+            if event.actor == ActorOrigin::Agent {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(event.binding, binding);
+    assert_eq!(
+        event.steps,
+        [
+            ActionTraceStep::Move { point: (50, 20) },
+            ActionTraceStep::Keyboard
+        ]
+    );
+    assert!(!serde_json::to_string(&event).unwrap().contains("secret"));
+    assert!(
+        receiver
+            .recorded()
+            .iter()
+            .any(|op| matches!(op, Primitive::Move {point} if point.x == 0.5 && point.y == 0.25))
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert!(traces.recv().await.is_none());
 }

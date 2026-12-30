@@ -17,6 +17,44 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Native window IDs are opaque; never reinterpret a compositor UUID as an HWND.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "platform", rename_all = "snake_case")]
+pub enum NativeWindow {
+    Win32 { hwnd: isize },
+    MacOs { cg_window_id: u32 },
+    X11 { xid: u32 },
+    Wayland { wayland_id: String },
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowKey {
+    pub pid: u32,
+    /// Host process-start token, not just the recyclable PID.
+    pub process_instance: String,
+    pub native: NativeWindow,
+    /// Advance on graphics session or accessibility bus restart.
+    pub session_generation: u64,
+}
+
+impl WindowKey {
+    pub fn verify(&self, live: &Self) -> Result<(), ResolveError> {
+        if self != live {
+            return Err(ResolveError::StaleRef(
+                "window or provider generation changed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefEvidence {
+    Retained,
+    ProofOnly,
+}
+
 /// How a saved ref reached its element.
 ///
 /// `Replacement` means the platform resolver reported the retained element
@@ -153,7 +191,7 @@ impl FullPredicate {
     }
 }
 
-fn meaningful(value: Option<&str>) -> Option<&str> {
+pub(crate) fn meaningful(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.trim().is_empty())
 }
 
@@ -163,6 +201,7 @@ pub struct ResolvedRef {
     pub element: xa11y_core::ElementData,
     pub identity: xa11y_core::NodeIdentity,
     pub landing: RefLanding,
+    pub evidence: RefEvidence,
 }
 
 /// Failures of saved-ref resolution and approval continuity.
@@ -234,6 +273,7 @@ pub fn resolve_saved_ref_landing(
                     element,
                     identity,
                     landing: RefLanding::Original,
+                    evidence: RefEvidence::Retained,
                 });
             }
             // The retained object no longer names this node; re-identify by proof.
@@ -300,6 +340,11 @@ pub fn resolve_saved_ref_for_action(
 ) -> Result<AuthorizedRef, ResolveError> {
     let resolved = resolve_saved_ref_landing(resolver, entry)?;
     enforce_approval_continuity(resolved.landing, entry.approval_token.as_deref())?;
+    if resolved.evidence == RefEvidence::ProofOnly && entry.approval_token.is_some() {
+        return Err(ResolveError::UnprovenCapture(
+            "object approval requires retained identity".into(),
+        ));
+    }
     Ok(AuthorizedRef { resolved })
 }
 
@@ -346,6 +391,7 @@ fn resolve_by_proof(
                 element,
                 identity,
                 landing,
+                evidence: RefEvidence::ProofOnly,
             })
         }
         count => {
@@ -452,6 +498,7 @@ mod tests {
         let resolved = resolve_saved_ref_landing(&resolver, &entry).expect("original landing");
         assert_eq!(resolved.landing, RefLanding::Original);
         assert_eq!(resolved.identity, id);
+        assert_eq!(resolved.evidence, RefEvidence::Retained);
         assert_eq!(resolved.element.name.as_deref(), Some("Save"));
         assert_eq!(resolver.strict_calls.get(), 1);
         assert_eq!(resolver.enumerate_calls.get(), 0);
@@ -621,6 +668,12 @@ mod tests {
         assert_eq!(resolved.identity, id);
         assert_eq!(resolver.strict_calls.get(), 0);
         assert_eq!(resolver.enumerate_calls.get(), 1);
+        assert_eq!(resolved.evidence, RefEvidence::ProofOnly);
+        entry.approval_token = Some("old".into());
+        assert!(matches!(
+            resolve_saved_ref_for_action(&resolver, &entry),
+            Err(ResolveError::UnprovenCapture(_))
+        ));
     }
 
     #[test]

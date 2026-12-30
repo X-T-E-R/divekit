@@ -7,12 +7,19 @@ license = "MIT"
 repository = "https://github.com/xa11y/xa11y"
 description = "Linux backend for xa11y: AT-SPI2, native window management, input simulation, and screen capture"
 
+[features]
+default = ["tree", "semantic-actions", "physical-input", "capture"]
+tree = []
+semantic-actions = ["tree"]
+physical-input = ["dep:evdev", "dep:xkbcommon", "x11rb/xtest"]
+capture = ["dep:png"]
+
 [dependencies]
 xa11y-core = { path = "../xa11y-core", version = "=0.16.4", default-features = false }
 serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-png = "0.18"
+png = { version = "0.18", optional = true }
 rayon = "1"
 # Race a D-Bus call against the caller's deadline (zbus has no per-call
 # timeout). Both are already in the tree through zbus's async-io feature.
@@ -23,7 +30,7 @@ serde = "1"
 nix = { version = "0.31", features = ["socket"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # X11 + XTest for the X11 input-simulation backend.
-x11rb = { version = "0.14", default-features = false, features = ["xtest", "randr"] }
+x11rb = { version = "0.14", default-features = false, features = ["randr"] }
 # Debug-level records of which native mechanism a window verb chose. Already
 # in the tree through wayland-client; inert unless the consumer installs a logger.
 log = "0.4"
@@ -33,11 +40,11 @@ log = "0.4"
 # device just like a real keyboard/mouse. Requires the user to be in
 # the `input` group; this is the same gate xdotool, ydotool, Steam,
 # Wine, et al. use.
-evdev = "0.13"
+evdev = { version = "0.13", optional = true }
 # xkbcommon for keysym → evdev-keycode lookup. The X11 backend's
 # `keysym_for(Key)` mapping is reused; we then translate that keysym to
 # an evdev keycode through the compositor's xkb keymap.
-xkbcommon = "0.9"
+xkbcommon = { version = "0.9", optional = true }
 # wayland-client + the xdg-output protocol to query the live output scale so
 # the screenshot backend can report an honest HiDPI scale on Wayland sessions.
 # xdg-output's logical_size vs wl_output's physical mode yields the exact

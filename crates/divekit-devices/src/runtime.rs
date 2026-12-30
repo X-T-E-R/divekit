@@ -332,6 +332,9 @@ pub struct DeviceRuntime {
     android_adapter: RwLock<Option<Arc<crate::adapters::AndroidDeviceAdapter>>>,
     catalog: Mutex<CatalogState>,
     watch_tx: broadcast::Sender<WatchEvent>,
+    trace_tx: broadcast::Sender<crate::ActionTraceEvent>,
+    #[cfg(feature = "ipc")]
+    gesture_screens: Mutex<HashMap<(String, String), Vec<GestureScreen>>>,
     in_flight_connects: Mutex<HashMap<String, InFlightConnect>>,
     disconnect_quarantines: Mutex<HashMap<String, Vec<u64>>>,
     /// Unconfirmed held-input release records per target key (H3).
@@ -349,7 +352,63 @@ pub struct DeviceRuntime {
     last_persistence_error: Mutex<Option<String>>,
 }
 
+#[cfg(feature = "ipc")]
+struct GestureScreen {
+    subscription: Uuid,
+    control: Option<u64>,
+}
+
 impl DeviceRuntime {
+    /// Subscribe to confirmed action trajectories independently of catalog revisions.
+    pub fn watch_actions(&self) -> broadcast::Receiver<crate::ActionTraceEvent> {
+        self.trace_tx.subscribe()
+    }
+
+    #[cfg(feature = "ipc")]
+    pub(crate) fn register_gesture_screen(
+        &self,
+        binding: &Binding,
+        session: &str,
+        subscription: Uuid,
+    ) {
+        self.gesture_screens
+            .lock()
+            .entry((binding.key.clone(), session.trim().into()))
+            .or_default()
+            .push(GestureScreen {
+                subscription,
+                control: None,
+            });
+    }
+
+    #[cfg(feature = "ipc")]
+    pub(crate) async fn close_gesture_screen(
+        &self,
+        target: &str,
+        session: &str,
+        subscription: Uuid,
+    ) {
+        let key = (target.to_owned(), session.trim().to_owned());
+        let connection = {
+            let mut screens = self.gesture_screens.lock();
+            let Some(group) = screens.get_mut(&key) else {
+                return;
+            };
+            let Some(index) = group.iter().position(|s| s.subscription == subscription) else {
+                return;
+            };
+            let screen = group.remove(index);
+            if group.is_empty() {
+                screens.remove(&key);
+            }
+            screen.control
+        };
+        if let Some(id) = connection {
+            self.end_gesture(target, session, Some("screen_eof".into()), Some(id))
+                .await;
+        }
+    }
+
     /// Create a new [`DeviceRuntime`] backed by an in-memory store.
     #[must_use]
     pub fn new_in_memory() -> Arc<Self> {
@@ -392,6 +451,9 @@ impl DeviceRuntime {
             android_adapter: RwLock::new(None),
             catalog: Mutex::new(CatalogState::new(hist_cap)),
             watch_tx,
+            trace_tx: broadcast::channel(hist_cap).0,
+            #[cfg(feature = "ipc")]
+            gesture_screens: Mutex::default(),
             in_flight_connects: Mutex::new(HashMap::new()),
             disconnect_quarantines: Mutex::new(HashMap::new()),
             cleanup_unconfirmed: Mutex::new(HashMap::new()),
@@ -2760,6 +2822,9 @@ impl DeviceRuntime {
         cancel: CancellationToken,
     ) -> Result<ObservedFrame, DeviceError> {
         let _op = self.enter_operation()?;
+        let mut options = options;
+        options.include_accessibility |=
+            options.overlay == Some(crate::model::ObserveOverlay::Numbered);
         self.capture_frame(target_or_binding, options, cancel, CapturePurpose::Observe)
             .await
     }
@@ -3140,6 +3205,7 @@ impl DeviceRuntime {
                         max_size: spec.max_edge.map(|e| (e, e)),
                         roi: None,
                         include_accessibility: false,
+                        overlay: None,
                     };
                     let last = last_published.entry((spec.codec, spec.max_edge)).or_default();
                     let purpose = CapturePurpose::Screen {
@@ -3575,7 +3641,7 @@ impl DeviceRuntime {
         owner_id: &str,
         cause: Option<String>,
     ) -> Result<ControlTransitionReceipt, DeviceError> {
-        self.begin_gesture(target_key, session_id, owner_id, cause, None).await
+        self.begin_gesture(target_key, session_id, owner_id, cause, None, None).await
     }
 
     pub(crate) async fn begin_gesture(
@@ -3585,6 +3651,7 @@ impl DeviceRuntime {
         owner_id: &str,
         cause: Option<String>,
         connection: Option<u64>,
+        #[cfg_attr(not(feature = "ipc"), allow(unused_variables))] subscription: Option<Uuid>,
     ) -> Result<ControlTransitionReceipt, DeviceError> {
         let canonical = {
             let cat = self.catalog.lock();
@@ -3592,14 +3659,34 @@ impl DeviceRuntime {
                 .unwrap_or_else(|| canonicalize_target_key(target_key))
         };
         let domains = self.resolve_domains_for_target(&canonical);
-        let (control, revoked_epoch, revoked_grants) = self
-            .actions.arbiter
-            .as_contract()
-            .begin_gesture_on_connection(&domains, session_id, owner_id, cause, connection)?;
-
-        Ok(self
+        let (control, revoked_epoch, revoked_grants) = {
+            #[cfg(feature = "ipc")]
+            let mut screens = self.gesture_screens.lock();
+            #[cfg(feature = "ipc")]
+            let screen = {
+                let group = screens.get_mut(&(canonical.clone(), session_id.trim().into()));
+                match subscription {
+                    Some(sub) => Some(group.and_then(|g| g.iter_mut().find(|s| s.subscription == sub))
+                        .ok_or_else(|| DeviceError::StaleObservation { reason: "gesture subscription expired".into() })?),
+                    None => group.and_then(|g| g.last_mut()),
+                }
+            };
+            let result = self
+                .actions
+                .arbiter
+                .as_contract()
+                .begin_gesture_on_connection(&domains, session_id, owner_id, cause, connection)?;
+            #[cfg(feature = "ipc")]
+            if let (Some(id), Some(screen)) = (connection, screen) {
+                screen.control = Some(id);
+            }
+            result
+        };
+        let mut receipt = self
             .finish_preemption(canonical, domains, control, revoked_epoch, revoked_grants)
-            .await)
+            .await;
+        receipt.gesture_connection = connection;
+        Ok(receipt)
     }
 
     /// Called by an adapter only after a user-configured handoff has matched.
@@ -3696,6 +3783,11 @@ impl DeviceRuntime {
             emergency_latched: self.actions.arbiter.is_emergency_latched(),
             emergency_epoch: self.actions.arbiter.emergency_epoch(),
             revoked_epoch,
+            revoked_owners: revoked_grants
+                .into_iter()
+                .map(|grant| grant.owner_id)
+                .collect(),
+            gesture_connection: None,
             released_adapters,
             cleanup_unconfirmed: unconfirmed
                 .into_iter()
@@ -3735,6 +3827,7 @@ impl DeviceRuntime {
             .as_contract()
             .end_gesture_with_owner(&domains, session_id, cause, connection);
         let mut jobs = Vec::new();
+        let revoked_owners = release_owner.iter().cloned().collect();
         if let Some(owner) = release_owner {
             let mut pending = self.actions.human_lock_cancels.lock();
             for key in &domains {
@@ -3758,6 +3851,8 @@ impl DeviceRuntime {
             emergency_latched: self.actions.arbiter.is_emergency_latched(),
             emergency_epoch: self.actions.arbiter.emergency_epoch(),
             revoked_epoch: epoch,
+            revoked_owners,
+            gesture_connection: connection,
             released_adapters,
             cleanup_unconfirmed: unconfirmed
                 .into_iter()
@@ -3842,6 +3937,11 @@ impl DeviceRuntime {
             emergency_latched: self.actions.arbiter.is_emergency_latched(),
             emergency_epoch: self.actions.arbiter.emergency_epoch(),
             revoked_epoch,
+            revoked_owners: revoked_grants
+                .into_iter()
+                .map(|grant| grant.owner_id)
+                .collect(),
+            gesture_connection: None,
             released_adapters,
             cleanup_unconfirmed: unconfirmed
                 .into_iter()
@@ -3888,11 +3988,14 @@ impl DeviceRuntime {
                             .map(|expected| cs.owner_id.as_deref() == Some(expected))
                             .unwrap_or(true))
             });
+        let mut revoked_owners = Vec::new();
         let (released_adapters, unconfirmed) = if releasing_human_lock {
             {
                 let mut hmap = self.actions.human_lock_cancels.lock();
-                hmap.retain(|(domain, _), token| {
-                    if domains.contains(domain) {
+                hmap.retain(|(domain, owner), token| {
+                    if domains.contains(domain) && owner_id.is_none_or(|expected| expected == owner)
+                    {
+                        revoked_owners.push(owner.clone());
                         token.cancel();
                         false
                     } else {
@@ -3926,7 +4029,11 @@ impl DeviceRuntime {
                         continue;
                     }
                     if seen.insert((adapter.adapter_id().to_owned(), tkey.clone())) {
-                        jobs.push((Arc::clone(adapter), tkey.clone(), None));
+                        jobs.push((
+                            Arc::clone(adapter),
+                            tkey.clone(),
+                            owner_id.map(str::to_owned),
+                        ));
                     }
                 }
             }
@@ -3934,6 +4041,8 @@ impl DeviceRuntime {
         } else {
             (Vec::new(), Vec::new())
         };
+        revoked_owners.sort();
+        revoked_owners.dedup();
 
         let (control, revoked_epoch) =
             self.actions.arbiter
@@ -3948,6 +4057,8 @@ impl DeviceRuntime {
             emergency_latched: self.actions.arbiter.is_emergency_latched(),
             emergency_epoch: self.actions.arbiter.emergency_epoch(),
             revoked_epoch,
+            revoked_owners,
+            gesture_connection: None,
             released_adapters,
             cleanup_unconfirmed: unconfirmed
                 .into_iter()
@@ -4074,7 +4185,10 @@ impl DeviceRuntime {
     pub async fn emergency_stop(&self, reason: impl Into<String>) -> ControlTransitionReceipt {
         let reason = reason.into();
         self.actions.estop_cancel.lock().cancel();
-        let (estop_epoch, affected_domains) = self.actions.arbiter.engage_emergency_stop(reason.clone());
+        let (estop_epoch, affected_domains, revoked_owners) = self
+            .actions
+            .arbiter
+            .engage_emergency_stop_detailed(reason.clone());
 
         // F03/H3: Release held physical keys/buttons CONCURRENTLY with bounded timeout
         // so a hung remote never delays local desktop or phone key release!
@@ -4105,6 +4219,8 @@ impl DeviceRuntime {
             emergency_latched: true,
             emergency_epoch: estop_epoch,
             revoked_epoch: estop_epoch,
+            revoked_owners,
+            gesture_connection: None,
             released_adapters,
             cleanup_unconfirmed: unconfirmed
                 .into_iter()
@@ -4140,6 +4256,8 @@ impl DeviceRuntime {
             emergency_latched: false,
             emergency_epoch: estop_epoch,
             revoked_epoch: estop_epoch,
+            revoked_owners: Vec::new(),
+            gesture_connection: None,
             released_adapters: Vec::new(),
             cleanup_unconfirmed: Vec::new(),
         })
@@ -4287,6 +4405,78 @@ impl ActionTarget for DeviceAction {
             &envelope.steps,
             batch.cancel,
         ).await
+    }
+
+    fn settled(&self, env: &ActionEnvelope, geometry: &crate::TargetGeometry, actor: ActorOrigin, receipt: &ActionReceipt) {
+        use crate::{ActionStep as S, ActionTraceStep as T, DeliveryStatus};
+        if self.0.trace_tx.receiver_count() == 0
+            || !matches!(
+                receipt.delivery_status,
+                DeliveryStatus::Accepted | DeliveryStatus::ExecutedWithEvidence
+            )
+            || receipt.completed_steps != env.steps.len()
+        {
+            return;
+        }
+        let transform = env.frame_ref.as_ref().map(|frame| &frame.transform);
+        let Ok(coords) = crate::model::ActionCoordinates::for_steps(
+            env.coordinate_mode,
+            geometry,
+            transform,
+            &env.steps,
+        ) else {
+            return;
+        };
+        let point = |x: &f64, y: &f64| coords.point(*x, *y).ok();
+        let steps = env
+            .steps
+            .iter()
+            .filter_map(|step| {
+                Some(match step {
+                    S::Move { x, y } => T::Move {
+                        point: point(x, y)?,
+                    },
+                    S::Click { x, y, .. } => T::Click {
+                        point: point(x, y)?,
+                    },
+                    S::Drag {
+                        start_x,
+                        start_y,
+                        end_x,
+                        end_y,
+                        ..
+                    } => T::Drag {
+                        from: point(start_x, start_y)?,
+                        to: point(end_x, end_y)?,
+                    },
+                    S::Scroll { x, y, .. } => T::Scroll {
+                        point: point(x, y)?,
+                    },
+                    S::LongPress { x, y, .. } => T::LongPress {
+                        point: point(x, y)?,
+                    },
+                    S::MouseDown { x, y, .. } => T::Down {
+                        point: x.as_ref().zip(y.as_ref()).and_then(|(x, y)| point(x, y)),
+                    },
+                    S::MouseUp { x, y, .. } => T::Up {
+                        point: x.as_ref().zip(y.as_ref()).and_then(|(x, y)| point(x, y)),
+                    },
+                    S::Key { .. }
+                    | S::KeyDown { .. }
+                    | S::KeyUp { .. }
+                    | S::Type { .. }
+                    | S::HoldKey { .. } => T::Keyboard,
+                    _ => T::Other,
+                })
+            })
+            .collect();
+        let _ = self.0.trace_tx.send(crate::ActionTraceEvent {
+            binding: env.binding.clone(),
+            actor,
+            at_ms: now_unix_ms(),
+            steps,
+            cleanup_unconfirmed: receipt.cleanup_unconfirmed.is_some(),
+        });
     }
 
     async fn pending_paste(&self, adapter: &Self::Receiver, key: &str) -> Option<crate::model::PasteReference> {

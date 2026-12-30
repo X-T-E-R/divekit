@@ -14,5 +14,5 @@ pub use divekit_contract::{AxStatus, AxSummary, DomainArbiter};
 pub use delivery::{AdapterObserveOutput, AdapterStepOutcome, WriteFence};
 pub use model::ActionReceipt as ActReceipt;
 pub use model::*;
-pub use session::{ActResult, Action, Active, Host, Passive, Session, Shot};
+pub use session::{ActResult, Action, Active, Host, Passive, Session, SessionCapacity, Shot};
 pub use tokio_util::sync::CancellationToken;

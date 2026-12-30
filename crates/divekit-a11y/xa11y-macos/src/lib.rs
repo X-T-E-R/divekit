@@ -11,22 +11,22 @@
 //! `Unknown`. The full table is in the "Delivery disposition" section of the
 //! platform details reference.
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "physical-input"))]
 mod arrival;
 #[cfg(target_os = "macos")]
 mod ax;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "physical-input"))]
 mod input;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "capture"))]
 mod screenshot;
 
 #[cfg(target_os = "macos")]
 pub use ax::accessibility_grant_instructions;
 #[cfg(target_os = "macos")]
 pub use ax::MacOSProvider;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "physical-input"))]
 pub use input::MacOSInputProvider;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "capture"))]
 pub use screenshot::MacOSScreenshot;
 
 #[cfg(not(target_os = "macos"))]

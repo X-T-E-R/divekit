@@ -649,3 +649,29 @@ mod tests {
         assert!(cfg.is_app_muted(Some("C:/dir/1password.EXE")));
     }
 }
+
+/// Text-free projection of a confirmed write. Points are source pixels,
+/// independent of ROI, preview scale or virtual desktop origin.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionTraceStep {
+    Move { point: (i32, i32) },
+    Click { point: (i32, i32) },
+    Drag { from: (i32, i32), to: (i32, i32) },
+    Scroll { point: (i32, i32) },
+    Down { point: Option<(i32, i32)> },
+    Up { point: Option<(i32, i32)> },
+    LongPress { point: (i32, i32) },
+    Keyboard,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ActionTraceEvent<B> {
+    pub binding: B,
+    pub actor: crate::ActorOrigin,
+    pub at_ms: u64,
+    pub steps: Vec<ActionTraceStep>,
+    /// Never include arbitrary backend diagnostics or typed content in a trace.
+    pub cleanup_unconfirmed: bool,
+}

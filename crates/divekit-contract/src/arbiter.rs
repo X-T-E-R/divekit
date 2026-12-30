@@ -316,10 +316,22 @@ struct ActiveWriteGrant {
     cancel: ArbiterCancelToken,
 }
 
-struct HumanGesture {
-    owner: String,
-    connection: Option<u64>,
+/// Quiet interval following the last UP. None inherits the host interval;
+/// Some(0) permits immediate resumption. Never expires a held gesture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftResumePolicy {
+    pub quiet_ms: Option<u64>,
 }
+
+impl SoftResumePolicy {
+    pub fn delay(self, host_default: std::time::Duration) -> std::time::Duration {
+        self.quiet_ms
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(host_default)
+    }
+}
+
+type GestureKey = (String, Option<u64>);
 
 #[derive(Default)]
 struct ArbiterInner {
@@ -330,7 +342,7 @@ struct ArbiterInner {
     /// Active continuous human gesture session IDs per physical domain (H1).
     /// While non-empty, agent writes are blocked without any 10s auto-clear timer
     /// until explicit `human_gesture_end`, `release_takeover`, disconnect, or estop.
-    human_gestures: BTreeMap<PhysicalDomainKey, BTreeMap<String, HumanGesture>>,
+    human_gestures: BTreeMap<PhysicalDomainKey, BTreeMap<GestureKey, String>>,
     emergency_latched: bool,
     emergency_epoch: u64,
     emergency_reason: Option<String>,
@@ -518,7 +530,7 @@ impl UnifiedDomainArbiter {
         self.lock_inner()
             .human_gestures
             .get(key)
-            .map(|s| s.keys().cloned().collect())
+            .map(|s| s.keys().map(|(session, _)| session.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -1095,6 +1107,18 @@ impl UnifiedDomainArbiter {
                     epoch: inner.emergency_epoch,
                 });
             }
+            let gesture = (session_id.to_owned(), connection);
+            if domains.iter().any(|key| {
+                inner
+                    .human_gestures
+                    .get(key)
+                    .and_then(|sessions| sessions.get(&gesture))
+                    .is_some_and(|owner| owner != owner_id)
+            }) {
+                return Err(ArbiterError::NotPermitted {
+                    reason: "gesture on this connection already held by another owner".into(),
+                });
+            }
             let to_remove: Vec<u64> = inner
                 .active
                 .iter()
@@ -1117,13 +1141,7 @@ impl UnifiedDomainArbiter {
                 let had_revoked = revoked.iter().any(|g| g.write_keys.contains(key));
                 let gestures = inner.human_gestures.entry(key.clone()).or_default();
                 let was_idle = gestures.is_empty();
-                gestures.insert(
-                    session_id.to_owned(),
-                    HumanGesture {
-                        owner: owner_id.to_owned(),
-                        connection,
-                    },
-                );
+                gestures.insert(gesture.clone(), owner_id.to_owned());
 
                 let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
                 if ctrl.holder == ControlHolder::Human && ctrl.kind == ControlKind::ManualLock {
@@ -1186,6 +1204,18 @@ impl UnifiedDomainArbiter {
         cause: Option<String>,
         expected_connection: Option<u64>,
     ) -> (ControlState, u64, bool, Option<String>) {
+        self.end_gesture_checked(domains, session_id, cause, expected_connection, None)
+    }
+
+    /// Compare the original DOWN identity under the same lock as removal.
+    pub fn end_gesture_checked(
+        &self,
+        domains: &[PhysicalDomainKey],
+        session_id: &str,
+        cause: Option<String>,
+        expected_connection: Option<u64>,
+        expected_owner: Option<&str>,
+    ) -> (ControlState, u64, bool, Option<String>) {
         let session_id = session_id.trim();
         let mut inner = self.lock_inner();
         let mut ended_any = false;
@@ -1193,13 +1223,21 @@ impl UnifiedDomainArbiter {
         for key in domains {
             let mut removed_here = false;
             if let Some(set) = inner.human_gestures.get_mut(key) {
-                if expected_connection.is_some()
-                    && set.get(session_id).is_none_or(|g| g.connection != expected_connection)
-                {
+                let mut matches = set.iter().filter(|((session, conn), id)| {
+                    session == session_id
+                        && (expected_connection.is_none() || *conn == expected_connection)
+                        && expected_owner.is_none_or(|expected| expected == id.as_str())
+                });
+                let Some((gesture, _)) = matches.next() else {
+                    continue;
+                };
+                // An unqualified legacy UP is not authority over two connections.
+                if matches.next().is_some() {
                     continue;
                 }
-                if let Some(ended) = set.remove(session_id) {
-                    owner = Some(ended.owner);
+                let gesture = gesture.clone();
+                if let Some(ended) = set.remove(&gesture) {
+                    owner = Some(ended);
                     removed_here = true;
                     ended_any = true;
                 }
@@ -1216,6 +1254,7 @@ impl UnifiedDomainArbiter {
                 if !(ctrl.holder == ControlHolder::Human && ctrl.kind == ControlKind::ManualLock) {
                     ctrl.holder = ControlHolder::Human;
                     ctrl.kind = ControlKind::Soft;
+                    ctrl.owner_id.clone_from(&owner);
                     if let Some(ref c) = cause {
                         ctrl.cause = Some(c.clone());
                     }
@@ -1229,10 +1268,54 @@ impl UnifiedDomainArbiter {
                 inner
                     .human_gestures
                     .get(key)
-                    .is_some_and(|sessions| sessions.values().any(|v| &v.owner == id))
+                    .is_some_and(|sessions| sessions.values().any(|v| v == id))
             })
         });
         (effective, epoch, ended_any, release_owner)
+    }
+
+    /// Drop every DOWN owned by a disconnected input stream, including those
+    /// whose target disappeared from the host catalog before its EOF arrived.
+    /// Each returned owner is now idle on the listed physical domains.
+    pub fn end_gestures_for_connection(&self, connection: u64) -> Vec<RevokedGrantSummary> {
+        let mut inner = self.lock_inner();
+        let mut released = BTreeMap::<String, Vec<PhysicalDomainKey>>::new();
+        let ArbiterInner {
+            human_gestures,
+            control_by_domain,
+            ..
+        } = &mut *inner;
+        human_gestures.retain(|key, sessions| {
+            let mut ended = Vec::new();
+            sessions.retain(|(_, conn), owner| {
+                if *conn != Some(connection) {
+                    return true;
+                }
+                ended.push(owner.clone());
+                false
+            });
+            if let Some(last) = ended.last() {
+                let control = Self::control_mut(control_by_domain, key);
+                if control.kind == ControlKind::Soft {
+                    control.owner_id = Some(sessions.values().next().unwrap_or(last).clone());
+                }
+            }
+            ended.sort();
+            ended.dedup();
+            for owner in ended {
+                if !sessions.values().any(|g| g == &owner) {
+                    released.entry(owner).or_default().push(key.clone());
+                }
+            }
+            !sessions.is_empty()
+        });
+        released
+            .into_iter()
+            .map(|(owner_id, write_keys)| RevokedGrantSummary {
+                owner_id,
+                write_keys,
+            })
+            .collect()
     }
 
     /// Linearized high-priority takeover (human manual lock, human soft touch, or
@@ -1288,6 +1371,12 @@ impl UnifiedDomainArbiter {
 
             for key in domains {
                 let ctrl = Self::control_mut(&mut inner.control_by_domain, key);
+                if kind == ControlKind::Soft
+                    && ctrl.holder == ControlHolder::Human
+                    && ctrl.kind == ControlKind::ManualLock
+                {
+                    continue;
+                }
                 ctrl.epoch = ctrl.epoch.saturating_add(1);
                 ctrl.holder = holder;
                 ctrl.kind = kind;
@@ -1452,6 +1541,24 @@ impl UnifiedDomainArbiter {
         let mut inner = self.lock_inner();
         let req_owner = owner_id.map(str::trim).filter(|s| !s.is_empty());
         for key in domains {
+            if actor == ActorOrigin::Human
+                && let Some(owner) = req_owner
+                && (inner
+                    .human_gestures
+                    .get(key)
+                    .is_some_and(|sessions| sessions.values().any(|g| g != owner))
+                    || inner.control_by_domain.get(key).is_some_and(|ctrl| {
+                        ctrl.holder == ControlHolder::Human
+                            && ctrl.owner_id.as_deref().is_some_and(|id| id != owner)
+                    }))
+            {
+                return Err(ArbiterError::NotPermitted {
+                    reason: format!(
+                        "human takeover on {} has another owner",
+                        key.display_label()
+                    ),
+                });
+            }
             if let Some(ctrl) = inner.control_by_domain.get(key)
                 && actor == ActorOrigin::Agent
             {
@@ -1514,7 +1621,37 @@ impl UnifiedDomainArbiter {
         expected_owner_id: &str,
         cause: Option<String>,
     ) -> Option<(ControlState, u64)> {
+        self.release_soft_takeover_checked(domains, expected_owner_id, None, true, cause)
+    }
+
+    /// A timer must supply the aggregate epoch returned at UP, and require idle.
+    /// With an epoch, a multi-domain release is all-or-nothing. Without it the
+    /// legacy host resume releases matching domains only.
+    pub fn release_soft_takeover_checked(
+        &self,
+        domains: &[PhysicalDomainKey],
+        expected_owner_id: &str,
+        expected_epoch: Option<u64>,
+        require_no_active_gesture: bool,
+        cause: Option<String>,
+    ) -> Option<(ControlState, u64)> {
         let mut inner = self.lock_inner();
+        if require_no_active_gesture && domains.iter().any(|k| inner.human_gestures.contains_key(k))
+        {
+            return None;
+        }
+        if let Some(epoch) = expected_epoch
+            && (Self::effective_control_state_locked(&inner, domains).epoch != epoch
+                || domains.iter().any(|key| {
+                    inner.control_by_domain.get(key).is_none_or(|ctrl| {
+                        ctrl.holder != ControlHolder::Human
+                            || ctrl.kind != ControlKind::Soft
+                            || ctrl.owner_id.as_deref() != Some(expected_owner_id)
+                    })
+                }))
+        {
+            return None;
+        }
         let mut changed = false;
         for key in domains {
             if let Some(ctrl) = inner.control_by_domain.get_mut(key)
@@ -1565,11 +1702,27 @@ impl UnifiedDomainArbiter {
     /// increments `emergency_epoch` and EVERY tracked domain epoch ONCE,
     /// immediately cancels all active grants, and notifies listeners non-blockingly.
     pub fn engage_emergency_stop(&self, reason: String) -> (u64, Vec<PhysicalDomainKey>) {
-        let (estop_epoch, affected_domains, listeners, cancelled_tokens) = {
+        let (epoch, domains, _) = self.engage_emergency_stop_detailed(reason);
+        (epoch, domains)
+    }
+
+    pub fn engage_emergency_stop_detailed(
+        &self,
+        reason: String,
+    ) -> (u64, Vec<PhysicalDomainKey>, Vec<String>) {
+        let (estop_epoch, affected_domains, listeners, cancelled_tokens, owners) = {
             let mut inner = self.lock_inner();
             inner.emergency_latched = true;
             inner.emergency_epoch = inner.emergency_epoch.saturating_add(1);
             inner.emergency_reason = Some(reason.clone());
+            let mut owners: Vec<_> = inner
+                .human_gestures
+                .values()
+                .flat_map(|set| set.values().cloned())
+                .collect();
+            owners.extend(inner.active.values().map(|grant| grant.owner_id.clone()));
+            owners.sort();
+            owners.dedup();
             inner.human_gestures.clear();
             let mut domains: Vec<PhysicalDomainKey> =
                 inner.control_by_domain.keys().cloned().collect();
@@ -1585,7 +1738,13 @@ impl UnifiedDomainArbiter {
                 .drain()
                 .map(|(_, grant)| grant.cancel)
                 .collect();
-            (inner.emergency_epoch, domains, inner.listeners.clone(), tokens)
+            (
+                inner.emergency_epoch,
+                domains,
+                inner.listeners.clone(),
+                tokens,
+                owners,
+            )
         };
 
         for token in cancelled_tokens {
@@ -1600,7 +1759,7 @@ impl UnifiedDomainArbiter {
         for listener in listeners {
             listener(event.clone());
         }
-        (estop_epoch, affected_domains)
+        (estop_epoch, affected_domains, owners)
     }
 
     /// Explicitly clear the latched emergency stop (requires Human/System origin).
@@ -2383,6 +2542,59 @@ mod tests {
         let (st_ml_end, _, _) =
             arbiter.human_gesture_end(std::slice::from_ref(&phone), "panel-ml", None);
         assert_eq!(st_ml_end.kind, ControlKind::ManualLock);
+    }
+
+    #[test]
+    fn tuning_gestures_and_stale_timer() {
+        let arbiter = UnifiedDomainArbiter::new();
+        let d = &[PhysicalDomainKey::Local];
+        let begin = |session, owner, conn| {
+            arbiter.begin_gesture_on_connection(d, session, owner, None, Some(conn))
+        };
+        let end = |session, owner, conn| {
+            arbiter.end_gesture_checked(d, session, None, Some(conn), Some(owner))
+        };
+        let resume = |epoch| arbiter.release_soft_takeover_checked(d, "b", Some(epoch), true, None);
+        let (_, epoch, _) = begin("1", "b", 1).unwrap();
+        assert!(resume(epoch).is_none());
+        let (_, old, true, _) = end("1", "b", 1) else {
+            panic!()
+        };
+        begin("1", "a", 1).unwrap();
+        begin("2", "b", 2).unwrap();
+        assert!(begin("2", "a", 2).is_err());
+        assert!(!end("2", "a", 2).2);
+        assert!(!end("2", "b", 1).2);
+        assert!(
+            arbiter
+                .release_takeover_for_owner(d, ActorOrigin::Human, Some("a"), None)
+                .is_err()
+        );
+        begin("2", "a", 1).unwrap();
+        assert!(!arbiter.human_gesture_end(d, "2", None).2);
+        let released = arbiter.end_gestures_for_connection(1);
+        assert_eq!(
+            released,
+            [RevokedGrantSummary {
+                owner_id: "a".into(),
+                write_keys: d.to_vec()
+            }]
+        );
+        assert!(arbiter.end_gestures_for_connection(1).is_empty());
+        assert_eq!(arbiter.active_human_gesture_sessions(&d[0]), ["2"]);
+        let (_, now, _, owner) = end("2", "b", 2);
+        assert_eq!(owner.as_deref(), Some("b"));
+        assert!(arbiter.persistent_manual_locks().is_empty());
+        assert!(resume(old).is_none());
+        assert_eq!(resume(now).unwrap().0.holder, ControlHolder::Free);
+        for (quiet_ms, ms) in [(None, 9), (Some(0), 0), (Some(5), 5)] {
+            assert_eq!(
+                SoftResumePolicy { quiet_ms }
+                    .delay(std::time::Duration::from_millis(9))
+                    .as_millis(),
+                ms
+            );
+        }
     }
 
     #[test]

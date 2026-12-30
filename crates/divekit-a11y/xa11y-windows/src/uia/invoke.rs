@@ -29,8 +29,7 @@
 use super::*;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-use windows::Win32::UI::WindowsAndMessaging::InternalGetWindowText;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, InternalGetWindowText, GWL_STYLE, WS_DISABLED};
 use xa11y_core::{Deadline, Delivery, Diagnosis};
 
 /// How often a pending `Invoke` checks for a modal dialog and for the
@@ -117,7 +116,9 @@ fn window_facts(pid: u32) -> Result<Vec<WindowFacts>> {
                 hwnd: hwnd.0 as isize,
                 visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
                 owner: owner.map(|o| o.0 as isize),
-                owner_enabled: owner.is_none_or(|o| unsafe { IsWindowEnabled(o) }.as_bool()),
+                owner_enabled: owner.is_none_or(
+                    |o| unsafe { GetWindowLongW(o, GWL_STYLE) } as u32 & WS_DISABLED.0 == 0,
+                ),
                 title: window_title(hwnd),
                 owner_title: owner.map(window_title).unwrap_or_default(),
             }
