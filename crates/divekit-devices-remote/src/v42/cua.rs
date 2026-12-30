@@ -168,12 +168,47 @@ pub struct Observation {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "Map<String, Value>")]
 pub struct CuaError {
     pub code: String,
     pub message: String,
-    #[serde(default)]
     pub retryable: bool,
     pub detail: Option<Value>,
+}
+
+impl TryFrom<Map<String, Value>> for CuaError {
+    type Error = &'static str;
+
+    fn try_from(mut fields: Map<String, Value>) -> Result<Self, Self::Error> {
+        let Some(Value::String(code)) = fields.remove("code") else {
+            return Err("expected string error code");
+        };
+        let Some(Value::String(message)) = fields.remove("message") else {
+            return Err("expected string error message");
+        };
+        // Step errors are flat; v42-cli wraps the same metadata in `details`.
+        let mut retryable = fields.remove("retryable");
+        let mut detail = fields.remove("detail");
+        match fields.remove("details") {
+            Some(Value::Object(mut nested))
+                if nested.contains_key("retryable") || nested.contains_key("detail") =>
+            {
+                retryable = retryable.or_else(|| nested.remove("retryable"));
+                detail = detail.or_else(|| nested.remove("detail"));
+            }
+            other => detail = detail.or(other),
+        }
+        Ok(Self {
+            code,
+            message,
+            retryable: match retryable {
+                Some(Value::Bool(flag)) => flag,
+                None => false,
+                _ => return Err("expected boolean retryable"),
+            },
+            detail: detail.filter(|value| !value.is_null()),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Clone, Copy)]

@@ -307,6 +307,7 @@ struct WireError {
     message: String,
     status: Option<u16>,
     details: Option<Value>,
+    retryable: bool,
 }
 
 impl WireError {
@@ -316,7 +317,19 @@ impl WireError {
             message: message.into(),
             status: None,
             details: None,
+            retryable: false,
         }
+    }
+
+    fn from_cua_error(value: &Value) -> Result<Self, serde_json::Error> {
+        let error = cua::CuaError::deserialize(value)?;
+        Ok(Self {
+            code: error.code,
+            message: error.message,
+            status: wire_status(value),
+            details: error.detail,
+            retryable: error.retryable,
+        })
     }
 
     fn from_error_value(error: Option<&Value>, fallback_message: &str) -> Self {
@@ -335,25 +348,12 @@ impl WireError {
                 .unwrap_or(fallback_message)
                 .to_owned();
             let details = obj.get("details").filter(|value| !value.is_null()).cloned();
-            let mut status = obj
-                .get("status")
-                .and_then(status_u16)
-                .or_else(|| obj.get("httpStatus").and_then(status_u16))
-                .or_else(|| obj.get("http_status").and_then(status_u16));
-            if status.is_none()
-                && let Some(details_obj) = details.as_ref().and_then(Value::as_object)
-            {
-                status = details_obj
-                    .get("status")
-                    .and_then(status_u16)
-                    .or_else(|| details_obj.get("httpStatus").and_then(status_u16))
-                    .or_else(|| details_obj.get("http_status").and_then(status_u16));
-            }
             return Self {
                 code,
                 message,
-                status,
+                status: wire_status(&value),
                 details,
+                retryable: false,
             };
         }
         if let Some(text) = value.as_str()
@@ -412,24 +412,15 @@ impl WireError {
     }
 
     fn effective_status(&self) -> Option<u16> {
-        if let Some(s) = self.status {
-            return Some(s);
-        }
-        self.details
-            .as_ref()
-            .and_then(Value::as_object)
-            .and_then(|obj| {
-                obj.get("status")
-                    .and_then(status_u16)
-                    .or_else(|| obj.get("httpStatus").and_then(status_u16))
-                    .or_else(|| obj.get("http_status").and_then(status_u16))
-            })
+        self.status
+            .or_else(|| self.details.as_ref().and_then(wire_status))
     }
 }
 
-fn status_u16(value: &Value) -> Option<u16> {
-    let numeric = value.as_u64()?;
-    u16::try_from(numeric).ok()
+fn wire_status(value: &Value) -> Option<u16> {
+    ["status", "httpStatus", "http_status"]
+        .into_iter()
+        .find_map(|key| u16::try_from(value.get(key)?.as_u64()?).ok())
 }
 
 fn map_wire_error<F>(target_id: &str, op: &str, error: &WireError, redact: &F) -> RemoteDriverError
@@ -475,8 +466,13 @@ where
             reason: message,
         },
         _ => RemoteDriverError::ExecutionFailed(format!(
-            "v42 desktop control `{op}` failed ({}): {message}",
-            redact(&error.code)
+            "v42 desktop control `{op}` failed ({}{}): {message}",
+            redact(&error.code),
+            if error.retryable {
+                ", retryable=true"
+            } else {
+                ""
+            }
         )),
     }
 }
@@ -574,7 +570,10 @@ fn is_post_write_uncertain_session_error(wire: &WireError) -> bool {
     {
         return true;
     }
-    if wire.status.is_some_and(|status| (500..600).contains(&status)) {
+    if wire
+        .effective_status()
+        .is_some_and(|status| (500..600).contains(&status))
+    {
         return true;
     }
     let message = wire.message.to_ascii_lowercase();
@@ -1588,11 +1587,7 @@ async fn control_reader_loop<R>(
                         cua,
                     }) = state.pending.remove(&id)
                     {
-                        if cua
-                            && (!msg["ok"].is_boolean()
-                                || (msg["ok"] == false
-                                    && cua::CuaError::deserialize(&msg["error"]).is_err()))
-                        {
+                        if cua && !msg["ok"].is_boolean() {
                             let _ = tx.send(PendingReply::Malformed);
                         } else if msg.get("ok").and_then(Value::as_bool) == Some(true) {
                             let mut msg = msg;
@@ -1619,6 +1614,10 @@ async fn control_reader_loop<R>(
                                 }
                             }
                             let _ = tx.send(PendingReply::WireOk(data));
+                        } else if cua {
+                            let reply = WireError::from_cua_error(&msg["error"])
+                                .map_or(PendingReply::Malformed, PendingReply::WireErr);
+                            let _ = tx.send(reply);
                         } else {
                             let wire = WireError::from_error_value(
                                 msg.get("error"),
@@ -1749,6 +1748,78 @@ fn trim_tail(text: &mut String, max_bytes: usize) {
 mod r3_10_v42_conflict_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn cua_errors_preserve_step_and_cli_metadata_on_the_control_stream() {
+        let cli = json!({"code":"desktop_cua_busy","message":"busy",
+            "details":{"retryable":true,"detail":{"epoch":7}}});
+        let flat = json!({"code":"desktop_cua_busy","message":"busy",
+            "retryable":true,"detail":{"epoch":7}});
+        for raw in [&cli, &flat] {
+            let parsed = cua::CuaError::deserialize(raw).unwrap();
+            assert!(parsed.retryable);
+            assert_eq!(parsed.detail, Some(json!({"epoch":7})));
+        }
+        let mut mixed = cli.clone();
+        mixed["retryable"] = json!(false);
+        let parsed = cua::CuaError::deserialize(&mixed).unwrap();
+        assert!(!parsed.retryable);
+        assert_eq!(parsed.detail, Some(json!({"epoch":7})));
+        mixed["detail"] = json!({"epoch":8});
+        assert_eq!(
+            cua::CuaError::deserialize(&mixed).unwrap().detail,
+            Some(json!({"epoch":8}))
+        );
+        for details in [json!({"status":409}), json!([1,2]), json!("reason")] {
+            let raw = json!({"code":"conflict","message":"busy","details":details});
+            assert_eq!(cua::CuaError::deserialize(raw).unwrap().detail, Some(details));
+        }
+        let missing = json!({"message":"busy"});
+        for raw in [
+            missing.clone(),
+            json!({"code":4,"message":"busy"}),
+            json!({"code":"busy","message":{}}),
+            json!({"code":"busy","message":"busy","details":{"retryable":"yes"}}),
+        ] {
+            assert!(cua::CuaError::deserialize(raw).is_err());
+        }
+
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        peer.write_all(b"{\"event\":\"status\",\"control_ops\":{\"control_state\":[]}}\n")
+            .await
+            .unwrap();
+        let session = V42ControlSession::from_stdio("h", "v42:h:desktop", read, write)
+            .await
+            .unwrap();
+        let mut peer = BufReader::new(peer);
+        let lock = json!({"code":"conflict","message":"busy","details":{"retryable":false,
+            "detail":{"status":409,"controlledBy":"human","takeoverActive":true}}});
+        for (id, error) in [(1, cli), (2, flat), (3, missing), (4, lock)] {
+            let respond = async {
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req, json!({"id":id,"op":"control_state"}));
+                let reply = json!({"id":id,"ok":false,"error":error});
+                peer.get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(session.command("control_state", json!({})), respond)
+            })
+            .await
+            .unwrap();
+            match id {
+                3 => assert!(matches!(result, Err(RemoteDriverError::Protocol(_)))),
+                4 => assert!(matches!(result, Err(RemoteDriverError::HumanTakeoverActive { .. }))),
+                _ => assert!(matches!(result, Err(RemoteDriverError::ExecutionFailed(message))
+                    if message.contains("desktop_cua_busy, retryable=true): busy"))),
+            }
+        }
+    }
 
     #[test]
     fn r3_10_distinguishes_human_controlling_from_generic_409_conflict_and_transport_drop() {
