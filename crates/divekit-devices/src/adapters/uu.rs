@@ -993,7 +993,7 @@ impl DeviceAdapter for UuRemoteDeviceAdapter {
             self.verify_live_window_instance(&key, &instance, stage_hwnd)?;
 
             let encoded =
-                encode_rgba_for_observe(captured.rgba, captured.width, captured.height, &opts)?;
+                encode_rgba_for_observe(captured.rgba, captured.width, captured.height, &opts, &[])?;
             let content_rect = Some(captured.content.rect);
             let origin_px = captured.geometry.map_or((0, 0), |g| (g.left, g.top));
             let geometry = build_target_geometry_full(

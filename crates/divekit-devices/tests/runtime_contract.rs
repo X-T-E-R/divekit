@@ -7974,6 +7974,68 @@ async fn v2_r6_01_live_handshake_timeout_and_attached_write_lost_receipt() {
 }
 
 #[tokio::test]
+async fn tuning_ipc_screen_eof_ends_all_downs_and_up_is_idempotent() {
+    let rt = DeviceRuntime::new_in_memory();
+    let receiver = Arc::new(FakeDesktop::new());
+    rt.register_adapter(Arc::new(LocalDesktopAdapter::new(receiver.clone())));
+    rt.refresh_all(CancellationToken::new()).await;
+    let pipe = test_pipe("screen-multi-down");
+    let stop = CancellationToken::new();
+    let server = DeviceIpcServer::new(pipe.clone(), rt.clone(), stop.clone());
+    let panel = || DeviceIpcClient::new(pipe.clone()).with_host_token(server.host_control_token());
+    let (screen_client, a, b) = (panel(), panel(), panel());
+    let task = server.spawn().unwrap();
+    let target = "local:primary";
+    let (ready, screen) = screen_client
+        .subscribe_screen_for_session(
+            rt.current_binding(target).unwrap(),
+            ScreenOffer::default(),
+            Some("panel".into()),
+        )
+        .await
+        .unwrap();
+    let (first, second) = tokio::try_join!(
+        a.human_preempt_on_screen(&ready, "panel", "left", None),
+        b.human_preempt_on_screen(&ready, "panel", "right", None),
+    )
+    .unwrap();
+    assert_ne!(first.gesture_connection, second.gesture_connection);
+    for (client, owner, key) in [(&a, "left", "w"), (&b, "right", "z")] {
+        let env = local_input(&rt, owner, "down", ActionStep::KeyDown { key: key.into() });
+        let receipt = client.act_with_origin(env, ActorOrigin::Human).await.unwrap();
+        assert_eq!(receipt.completed_steps, 1, "{receipt:?}");
+    }
+    let sessions = || rt.arbiter().active_human_gesture_sessions(&PhysicalDomainKey::Local);
+    let ambiguous = screen_client.human_gesture_end(target, "panel", None).await.unwrap();
+    assert!(ambiguous.revoked_owners.is_empty());
+    assert_eq!(sessions(), ["panel", "panel"]);
+    assert_eq!(receiver.held_keys().len(), 2);
+    drop(screen);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !sessions().is_empty() || !receiver.held_keys().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("screen EOF must release both owners while both control connections are live");
+    let lease = screen_client.claim_with_policy(vec![target.into()], "agent", None).await.unwrap();
+    screen_client.release_lease_for(&lease).await.unwrap();
+
+    let down = a.human_preempt_begin(target, "pointer", "left", None).await.unwrap();
+    let up = a.human_gesture_end(target, "pointer", Some("pointerup".into())).await.unwrap();
+    assert_eq!(up.gesture_connection, down.gesture_connection);
+    assert_eq!(up.revoked_owners, ["left"]);
+    let blur = a.human_gesture_end(target, "pointer", Some("blur".into())).await.unwrap();
+    assert!(blur.revoked_owners.is_empty());
+    a.human_preempt_begin(target, "keyboard", "left", None).await.unwrap();
+    let cross = b.human_gesture_end(target, "keyboard", None).await.unwrap();
+    assert_eq!(cross.revoked_owners, ["left"]);
+    assert!(sessions().is_empty());
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn tuning_ipc_pin_trace_and_aba_eof() {
     use divekit_devices::ActionTraceStep;
     let rt = DeviceRuntime::new_in_memory();
@@ -8006,8 +8068,16 @@ async fn tuning_ipc_pin_trace_and_aba_eof() {
         .handshake("preview", vec![divekit_devices::CAP_ACTION_TRACE_V1.into()])
         .await
         .unwrap();
-    assert_eq!(clone.pinned_instance(), Some(ack.runtime_instance));
+    assert_eq!(clone.pinned_instance(), None);
+    let pinned = clone.with_runtime_instance(ack.runtime_instance);
+    assert_eq!(pinned.pinned_instance(), Some(ack.runtime_instance));
+    assert_eq!(observer.pinned_instance(), None);
+    pinned.snapshot(CatalogScope::default()).await.unwrap();
     let stale = panel().with_runtime_instance(Uuid::new_v4());
+    assert!(matches!(
+        stale.handshake("stale", vec![]).await,
+        Err(DeviceError::StaleObservation { .. })
+    ));
     let target = "local:primary";
     let binding = rt.current_binding(target).unwrap();
     assert!(matches!(

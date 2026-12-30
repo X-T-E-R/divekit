@@ -39,7 +39,7 @@ use crate::adapter::{
     DeviceAdapter, NativeStreamGuard, WriteFence,
 };
 use crate::adapters::{
-    build_target_geometry_full, encode_rgba_for_observe, prepare_steps,
+    build_target_geometry_full, prepare_steps,
     transcode_image_bytes_for_observe,
 };
 use crate::model::{
@@ -2412,18 +2412,13 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         (phys_w, phys_h),
                         (frame.video_width, frame.video_height),
                     );
-                    let mut effective_opts = opts.clone();
                     let source = Rect { x: 0, y: 0, width: src_w, height: src_h };
-                    let view = opts.roi.map(|roi| {
-                        divekit_contract::CoordMapper::new(source, source.clip_roi(roi)?,
-                            (frame.video_width, frame.video_height), None)
-                    }).transpose().map_err(|e| DeviceError::InvalidRequest { message: e.to_string() })?;
-                    effective_opts.roi = view.map(|v| v.sampled_roi());
-                    let encoded = encode_rgba_for_observe(
-                        frame.rgba.as_raw().to_vec(),
-                        frame.video_width,
-                        frame.video_height,
-                        &effective_opts,
+                    let crop_applied = opts.roi.map(|roi| source.clip_roi(roi))
+                        .transpose().map_err(|e| DeviceError::InvalidRequest { message: e.to_string() })?;
+                    // Keep the crop and AX nodes in physical pixels. The renderer maps
+                    // that crop to the sampled video raster and draws on the final view.
+                    let (bytes, width, height) = crate::pixels::encode_view_with_nodes(
+                        &frame.rgba, source, crop_applied, &opts, &accessibility.nodes,
                     )?;
                     let current_rot = rot_arc.load(Ordering::Acquire);
                     let live_geom_rev = scrcpy
@@ -2454,15 +2449,15 @@ impl DeviceAdapter for AndroidDeviceAdapter {
                         observation_id: obs_id,
                         source_seq: frame.seq,
                         captured_at_ms,
-                        encoding: encoded.encoding,
-                        width: encoded.width,
-                        height: encoded.height,
+                        encoding: opts.encoding,
+                        width,
+                        height,
                         geometry,
-                        bytes: encoded.bytes,
+                        bytes,
                         pointer: None,
                         active_window_title: active_title,
                         accessibility: accessibility.clone(),
-                        crop_applied: view.map(|v| v.roi),
+                        crop_applied,
                     })
                 };
 
@@ -2662,7 +2657,7 @@ impl DeviceAdapter for AndroidDeviceAdapter {
             // The cached scrcpy video frame is still pre-action until a genuinely newer post-action
             // video frame arrives and clears the barrier in the video branch above.
             let (encoded, src_w, src_h) =
-                transcode_image_bytes_for_observe(&shot.png_bytes, &opts)?;
+                transcode_image_bytes_for_observe(&shot.png_bytes, &opts, &accessibility.nodes)?;
             let current_rot = session_meta
                 .as_ref()
                 .map(|m| m.2.load(Ordering::Acquire))

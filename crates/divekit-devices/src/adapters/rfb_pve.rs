@@ -1707,6 +1707,7 @@ impl DeviceAdapter for RfbPveDeviceAdapter {
                 u32::from(fb_width),
                 u32::from(fb_height),
                 &opts,
+                &[],
             )?;
             let geometry = build_target_geometry(
                 u32::from(fb_width),

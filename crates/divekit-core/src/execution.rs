@@ -431,16 +431,6 @@ impl ActionKernel {
         }
 
         let rec = target.target_view(&envelope)?;
-        let latest_writer_obs = match rec.writer {
-            Ok(id) => id,
-            Err(err) => {
-                return Ok(Self::not_dispatched(
-                    &envelope.call_id,
-                    err.code(),
-                    err.to_string(),
-                ));
-            }
-        };
         if let Some(reason) = rec.unavailable {
             return Ok(Self::not_dispatched(
                 &envelope.call_id,
@@ -476,7 +466,17 @@ impl ActionKernel {
             ));
         }
 
-        let mut supplied_obs_id = latest_writer_obs;
+        // A geometry change also clears writer history. Report the binding change first.
+        let mut supplied_obs_id = match rec.writer {
+            Ok(id) => id,
+            Err(err) => {
+                return Ok(Self::not_dispatched(
+                    &envelope.call_id,
+                    err.code(),
+                    err.to_string(),
+                ));
+            }
+        };
         if let Some(ref fref) = envelope.frame_ref {
             if fref.binding != envelope.binding {
                 return Ok(Self::not_dispatched(

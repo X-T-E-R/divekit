@@ -1792,11 +1792,16 @@ pub fn draw_number_badge(
 
 /// Draw the one-based index into this frame's node list. The list itself is
 /// the #N → node_ref legend. Bounds and ROI must use the same pixel space.
+/// Returns the number of badges painted on the delivered image.
 pub fn draw_node_badges(
     image: &mut RgbaImage,
     roi: Rect,
     nodes: &[divekit_contract::AxNodeSummary],
-) {
+) -> usize {
+    if image.width() == 0 || image.height() == 0 {
+        return 0;
+    }
+    let mut painted = 0;
     for (index, node) in nodes.iter().enumerate() {
         let Some(bounds) = node.bounds else { continue };
         let axis = |start: i32, size: u32, origin: i32, length: u32, pixels: u32| {
@@ -1821,8 +1826,10 @@ pub fn draw_node_badges(
                 [24, 24, 22, 220],
                 [246, 244, 239, 255],
             );
+            painted += 1;
         }
     }
+    painted
 }
 
 /// Paint the calibrated `normalized_1000` coordinate grid (lines at 100..=900,

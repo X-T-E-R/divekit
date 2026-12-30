@@ -355,7 +355,7 @@ pub struct DeviceRuntime {
 #[cfg(feature = "ipc")]
 struct GestureScreen {
     subscription: Uuid,
-    control: Option<u64>,
+    controls: HashSet<u64>,
 }
 
 impl DeviceRuntime {
@@ -377,7 +377,7 @@ impl DeviceRuntime {
             .or_default()
             .push(GestureScreen {
                 subscription,
-                control: None,
+                controls: HashSet::new(),
             });
     }
 
@@ -389,7 +389,7 @@ impl DeviceRuntime {
         subscription: Uuid,
     ) {
         let key = (target.to_owned(), session.trim().to_owned());
-        let connection = {
+        let controls = {
             let mut screens = self.gesture_screens.lock();
             let Some(group) = screens.get_mut(&key) else {
                 return;
@@ -401,9 +401,9 @@ impl DeviceRuntime {
             if group.is_empty() {
                 screens.remove(&key);
             }
-            screen.control
+            screen.controls
         };
-        if let Some(id) = connection {
+        for id in controls {
             self.end_gesture(target, session, Some("screen_eof".into()), Some(id))
                 .await;
         }
@@ -2821,8 +2821,19 @@ impl DeviceRuntime {
         options: ObserveOptions,
         cancel: CancellationToken,
     ) -> Result<ObservedFrame, DeviceError> {
+        self.observe_with_origin(target_or_binding, options, cancel)
+            .await
+            .map(|(frame, _)| frame)
+    }
+
+    /// IPC needs the origin from this capture, not a later catalog revision.
+    pub(crate) async fn observe_with_origin(
+        &self,
+        target_or_binding: &str,
+        mut options: ObserveOptions,
+        cancel: CancellationToken,
+    ) -> Result<(ObservedFrame, (i32, i32)), DeviceError> {
         let _op = self.enter_operation()?;
-        let mut options = options;
         options.include_accessibility |=
             options.overlay == Some(crate::model::ObserveOverlay::Numbered);
         self.capture_frame(target_or_binding, options, cancel, CapturePurpose::Observe)
@@ -2835,7 +2846,7 @@ impl DeviceRuntime {
         options: ObserveOptions,
         cancel: CancellationToken,
         purpose: CapturePurpose<'_>,
-    ) -> Result<ObservedFrame, DeviceError> {
+    ) -> Result<(ObservedFrame, (i32, i32)), DeviceError> {
         let (target_key, conn_gen, geom_rev, capture_seq) = {
             let cat = self.catalog.lock();
             let key = Self::resolve_target_key_locked(&cat, target_or_binding).ok_or_else(|| {
@@ -2967,7 +2978,8 @@ impl DeviceRuntime {
                 );
         }
 
-        Ok(output.into_frame(commit.frame_ref, &options))
+        let origin = output.geometry.origin_px;
+        Ok((output.into_frame(commit.frame_ref, &options), origin))
     }
 
     /// Surface 3: Open a `dive.screen.v2` consumer subscription on `binding` and
@@ -3678,7 +3690,7 @@ impl DeviceRuntime {
                 .begin_gesture_on_connection(&domains, session_id, owner_id, cause, connection)?;
             #[cfg(feature = "ipc")]
             if let (Some(id), Some(screen)) = (connection, screen) {
-                screen.control = Some(id);
+                screen.controls.insert(id);
             }
             result
         };
@@ -3822,10 +3834,28 @@ impl DeviceRuntime {
                 .unwrap_or_else(|| canonicalize_target_key(target_key))
         };
         let domains = self.resolve_domains_for_target(&canonical);
-        let (control, epoch, ended, release_owner) = self
-            .actions.arbiter
-            .as_contract()
-            .end_gesture_with_owner(&domains, session_id, cause, connection);
+        let (control, epoch, ended, release_owner) = {
+            #[cfg(feature = "ipc")]
+            let mut screens = self.gesture_screens.lock();
+            let (control, epoch, ended, release_owner) = self
+                .actions
+                .arbiter
+                .as_contract()
+                .end_gesture_with_owner(&domains, session_id, cause, connection);
+            #[cfg(feature = "ipc")]
+            if let Some(group) = screens.get_mut(&(canonical.clone(), session_id.trim().into())) {
+                for screen in group {
+                    if let Some(id) = connection {
+                        screen.controls.remove(&id);
+                    } else if ended {
+                        // An unqualified UP succeeds only for the sole remaining DOWN.
+                        // Keep the screen lock through removal so a new DOWN cannot race it.
+                        screen.controls.clear();
+                    }
+                }
+            }
+            (control, epoch, ended, release_owner)
+        };
         let mut jobs = Vec::new();
         let revoked_owners = release_owner.iter().cloned().collect();
         if let Some(owner) = release_owner {
@@ -4484,7 +4514,10 @@ impl ActionTarget for DeviceAction {
     }
 
     async fn capture_after(&self, evidence: EvidenceBaseline<'_>, cancel: CancellationToken) -> Result<ObservedFrame, DeviceError> {
-        self.0.capture_frame(&evidence.binding.key, ObserveOptions::default(), cancel, CapturePurpose::After(evidence)).await
+        self.0
+            .capture_frame(&evidence.binding.key, ObserveOptions::default(), cancel, CapturePurpose::After(evidence))
+            .await
+            .map(|(frame, _)| frame)
     }
 
     async fn release_owner(&self, binding: Binding, owner: String, quarantine: Option<u64>) -> Option<String> {

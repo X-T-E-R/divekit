@@ -3842,6 +3842,46 @@ async fn split_v42_control_selection_replaces_geometry_without_caching_image_dat
 }
 
 #[tokio::test]
+async fn tuning_optional_duration_keeps_legacy_deadlines() {
+    for (timeout, expected_ms) in [
+        (None, None),
+        (Some(Duration::ZERO), Some(5)),
+        (Some(Duration::from_millis(12)), Some(12)),
+        (Some(Duration::from_secs(1)), None),
+    ] {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(client);
+        peer.write_all(b"{\"event\":\"status\",\"control\":true}\n").await.unwrap();
+        let session = V42ControlSession::from_stdio_with_timeout("h", "v42:h:desktop", r, w, 0, 5)
+            .await
+            .unwrap();
+        let reply = async {
+            let mut reader = BufReader::new(peer);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["op"], "status");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let data = json!({"ok":true, "id":request["id"], "data":{"alive":true}});
+            let sent = reader.get_mut().write_all(format!("{data}\n").as_bytes()).await;
+            if expected_ms.is_none() {
+                sent.unwrap();
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(session.command_with_optional_timeout("status", json!({}), timeout), reply).0
+        })
+        .await
+        .unwrap();
+        if let Some(expected) = expected_ms {
+            assert!(matches!(result, Err(RemoteDriverError::Timeout { timeout_ms, .. }) if timeout_ms == expected));
+        } else {
+            assert_eq!(result.unwrap()["alive"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn tuning_negotiated_control_ops_and_deadlines() {
     let (client, peer) = tokio::io::duplex(8192);
     let (r, w) = tokio::io::split(client);
@@ -3903,13 +3943,13 @@ async fn tuning_negotiated_control_ops_and_deadlines() {
     let obs = json!({"roi":[1,2,3,4]});
     assert_eq!(
         session
-            .command_with_timeout("observe", obs.clone(), 0)
+            .command_with_deadline_ms("observe", obs.clone(), Some(0))
             .await
             .unwrap()["shot_id"],
         "s"
     );
     assert_eq!(
-        session.command_with_timeout("act", op, 1000).await.unwrap()["delivery_status"],
+        session.command_with_deadline_ms("act", op, Some(1000)).await.unwrap()["delivery_status"],
         "accepted"
     );
     assert!(matches!(

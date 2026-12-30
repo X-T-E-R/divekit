@@ -1013,51 +1013,26 @@ pub async fn dispatch_oneshot(
         }
         DeviceIpcRequest::Observe {
             target,
-            options,
+            mut options,
             overlay,
         } => {
-            let requested_overlay = overlay
-                .or(options.overlay)
-                .filter(|&ov| ov != ObserveOverlay::None);
-            if requested_overlay == Some(ObserveOverlay::Numbered) {
-                let opts = ObserveOptions {
-                    overlay: requested_overlay,
-                    include_accessibility: true,
-                    ..options
-                };
-                match runtime.observe(&target, opts, cancel).await {
-                    Ok(frame) => {
-                        let mut wire: WireObservedFrame = frame.into();
-                        if !wire.accessibility.nodes.is_empty() {
-                            wire.applied_overlay = requested_overlay;
-                        }
-                        DeviceIpcResponse::Observed(wire)
-                    }
-                    Err(err) => DeviceIpcResponse::Error(err),
-                }
-            } else if let Some(ov) = requested_overlay {
-                let target_encoding = options.encoding;
-                let target_quality = options.quality;
-                let mut raw_opts = options;
-                raw_opts.encoding = FrameEncoding::RgbaRaw;
-                raw_opts.overlay = None;
-                match runtime.observe(&target, raw_opts, cancel).await {
-                    Ok(frame) => match apply_ipc_observe_overlay(
-                        frame,
-                        ov,
-                        target_encoding,
-                        target_quality,
-                    ) {
-                        Ok(wire_frame) => DeviceIpcResponse::Observed(wire_frame),
-                        Err(err) => DeviceIpcResponse::Error(err),
-                    },
-                    Err(err) => DeviceIpcResponse::Error(err),
-                }
-            } else {
-                match runtime.observe(&target, options, cancel).await {
-                    Ok(frame) => DeviceIpcResponse::Observed(frame.into()),
-                    Err(err) => DeviceIpcResponse::Error(err),
-                }
+            let overlay = overlay.or(options.overlay).unwrap_or_default();
+            options.overlay = None;
+            let encoding = options.encoding;
+            let quality = options.quality;
+            if overlay != ObserveOverlay::None {
+                options.encoding = FrameEncoding::RgbaRaw;
+                options.include_accessibility |= overlay == ObserveOverlay::Numbered;
+            }
+            let result = runtime
+                .observe_with_origin(&target, options, cancel)
+                .await
+                .and_then(|(frame, origin)| {
+                    apply_ipc_observe_overlay(frame, origin, overlay, encoding, quality)
+                });
+            match result {
+                Ok(wire) => DeviceIpcResponse::Observed(wire),
+                Err(err) => DeviceIpcResponse::Error(err),
             }
         }
         DeviceIpcRequest::Act { envelope, actor_origin }
@@ -1174,10 +1149,14 @@ pub async fn dispatch_oneshot(
 
 fn apply_ipc_observe_overlay(
     frame: ObservedFrame,
+    origin: (i32, i32),
     overlay: ObserveOverlay,
     target_encoding: FrameEncoding,
     target_quality: Option<u8>,
 ) -> Result<WireObservedFrame, DeviceError> {
+    if overlay == ObserveOverlay::None {
+        return Ok(frame.into());
+    }
     let mut img = if frame.encoding == FrameEncoding::RgbaRaw {
         divekit_frame::RgbaImage::from_raw(frame.width, frame.height, frame.bytes.to_vec())
             .ok_or_else(|| DeviceError::AdapterFailure {
@@ -1187,14 +1166,22 @@ fn apply_ipc_observe_overlay(
         divekit_frame::decode_rgba_image(&frame.bytes)
             .map_err(|message| DeviceError::AdapterFailure { message })?
     };
-    match overlay {
-        ObserveOverlay::Grid => divekit_frame::draw_grid_overlay(&mut img),
-        ObserveOverlay::Numbered | ObserveOverlay::None => {
-            return Err(DeviceError::InvalidRequest {
-                message: "only grid overlays can be applied after capture".into(),
-            });
-        }
-    }
+    let applied_overlay = if overlay == ObserveOverlay::Numbered {
+        let transform = &frame.frame_ref.transform;
+        let mut visible = transform.crop_bounds.unwrap_or(divekit_contract::Rect {
+            x: 0,
+            y: 0,
+            width: transform.source_px.0,
+            height: transform.source_px.1,
+        });
+        visible.x = visible.x.saturating_add(origin.0);
+        visible.y = visible.y.saturating_add(origin.1);
+        let count = divekit_frame::draw_node_badges(&mut img, visible, &frame.accessibility.nodes);
+        (count > 0).then_some(overlay)
+    } else {
+        divekit_frame::draw_grid_overlay(&mut img);
+        Some(overlay)
+    };
     let (out_w, out_h) = img.dimensions();
     let bytes = match target_encoding {
         FrameEncoding::Png => divekit_frame::encode_image_view(
@@ -1226,7 +1213,7 @@ fn apply_ipc_observe_overlay(
         pointer: frame.pointer,
         active_window_title: frame.active_window_title,
         accessibility: frame.accessibility,
-        applied_overlay: Some(overlay),
+        applied_overlay,
     })
 }
 
@@ -1316,14 +1303,9 @@ impl DeviceIpcClient {
         self
     }
 
+    /// Explicit attachment only. A discovery handshake caches capabilities, not a pin.
     pub fn pinned_instance(&self) -> Option<Uuid> {
-        self.runtime_instance.or_else(|| {
-            self.session
-                .negotiated
-                .lock()
-                .as_ref()
-                .map(|ack| ack.runtime_instance)
-        })
+        self.runtime_instance
     }
 
     pub(crate) fn pin_instance(&mut self, ack: &DeviceHandshakeAck) {
@@ -1427,20 +1409,12 @@ impl DeviceIpcClient {
             let response = local_transport::receive_msgpack(&mut stream, MAX_RESPONSE).await?;
             // Host attach uses exchange directly before pin_instance; standalone callers use handshake.
             if let DeviceIpcResponse::HandshakeAck(ack) = &response {
-                let mut negotiated = self.session.negotiated.lock();
-                if self
-                    .runtime_instance
-                    .is_some_and(|pin| pin != ack.runtime_instance)
-                    || negotiated
-                        .as_ref()
-                        .is_some_and(|prior| prior.runtime_instance != ack.runtime_instance)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "handshake runtime_instance changed",
-                    ));
+                if self.pinned_instance().is_some_and(|pin| pin != ack.runtime_instance) {
+                    return Ok(DeviceIpcResponse::Error(DeviceError::StaleObservation {
+                        reason: "handshake runtime_instance changed".into(),
+                    }));
                 }
-                *negotiated = Some(ack.clone());
+                *self.session.negotiated.lock() = Some(ack.clone());
             }
             Ok(response)
         })
@@ -1768,10 +1742,7 @@ impl DeviceIpcClient {
             .gestures
             .lock()
             .get(&(target.clone(), session.clone()))
-            .map(|(id, _)| *id)
-            .ok_or_else(|| DeviceError::NotPermitted {
-                reason: "no matching DOWN on this client".into(),
-            })?;
+            .and_then(|(id, _)| *id);
         self.end_gesture_on(target, session, connection, cause)
             .await
     }
@@ -2394,6 +2365,7 @@ mod tests {
 
         let wire_png = super::apply_ipc_observe_overlay(
             raw_frame.clone(),
+            (0, 0),
             ObserveOverlay::Grid,
             FrameEncoding::Png,
             None,
@@ -2428,6 +2400,7 @@ mod tests {
         // Also supports JPEG output directly after server-side grid painting.
         let wire_jpg = super::apply_ipc_observe_overlay(
             raw_frame,
+            (0, 0),
             ObserveOverlay::Grid,
             FrameEncoding::Jpeg,
             Some(85),

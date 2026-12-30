@@ -900,6 +900,58 @@ async fn split_x_unavailable_ax() {
 }
 
 #[tokio::test]
+async fn tuning_ipc_numbered_reports_only_visible_painted_nodes() {
+    use divekit_contract::{AxNodeSummary, AxStatus, AxSummary};
+    use divekit_devices::model::ObserveOverlay;
+
+    let (rt, adapter, _) = DelayedDesktop::setup().await;
+    let cancel = CancellationToken::new();
+    let pipe = test_pipe("numbered");
+    let server = DeviceIpcServer::new(pipe.clone(), rt, cancel.clone()).spawn().unwrap();
+    let client = DeviceIpcClient::new(pipe);
+    // Desktop origin (-64, -20), local ROI (8, 0) => visible origin (-56, -20).
+    let roi = Rect { x: 8, y: 0, width: 48, height: 32 };
+    for (bounds, painted) in [
+        (None, false),
+        (Some(Rect { x: -64, y: -16, width: 8, height: 1 }), false),
+        (Some(Rect { x: -50, y: -16, width: 1, height: 1 }), true),
+    ] {
+        // DelayedDesktop supplies nodes after its underlying adapter has encoded the frame.
+        *adapter.ax.lock() = Some(AxSummary {
+            status: AxStatus::Ok,
+            nodes: vec![AxNodeSummary {
+                node_ref: "save".into(),
+                role: "button".into(),
+                label: None,
+                value: None,
+                states: vec![],
+                bounds,
+                is_password: false,
+            }],
+            ..Default::default()
+        });
+        let frame = client
+            .observe_wire(
+                LOCAL,
+                ObserveOptions {
+                    roi: Some(roi),
+                    ..Default::default()
+                },
+                Some(ObserveOverlay::Numbered),
+            )
+            .await
+            .unwrap();
+        assert_eq!(frame.accessibility.nodes.len(), 1);
+        assert_eq!(frame.applied_overlay, painted.then_some(ObserveOverlay::Numbered));
+        let image = divekit_frame::decode_rgba_image(&frame.bytes).unwrap();
+        assert_eq!(image.dimensions(), (48, 32));
+        assert_eq!(image.get_pixel(11, 6).0 == [246, 244, 239, 255], painted);
+    }
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn split_e_after_frame_tracks_action_rotation_without_reviving_old_ticket() {
     let (rt, adapter, fake) = DelayedDesktop::setup().await;
     let writer = capture(&rt).await.frame_ref;

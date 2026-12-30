@@ -167,6 +167,7 @@ pub(crate) fn encode_rgba_for_observe(
     width: u32,
     height: u32,
     options: &ObserveOptions,
+    nodes: &[divekit_contract::AxNodeSummary],
 ) -> Result<EncodedFrame, DeviceError> {
     if width == 0 || height == 0 {
         return Err(DeviceError::AdapterFailure {
@@ -205,7 +206,8 @@ pub(crate) fn encode_rgba_for_observe(
     let source = RgbaImage::from_raw(width, height, rgba).ok_or_else(|| DeviceError::AdapterFailure {
         message: format!("invalid RGBA buffer dimensions {width}x{height}"),
     })?;
-    let (bytes, out_w, out_h) = crate::pixels::encode_view(&source, full, crop_applied, options)?;
+    let (bytes, out_w, out_h) =
+        crate::pixels::encode_view_with_nodes(&source, full, crop_applied, options, nodes)?;
 
     Ok(EncodedFrame {
         bytes,
@@ -220,9 +222,16 @@ pub(crate) fn encode_rgba_for_observe(
 pub(crate) fn transcode_image_bytes_for_observe(
     raw_encoded: &[u8],
     options: &ObserveOptions,
+    nodes: &[divekit_contract::AxNodeSummary],
 ) -> Result<(EncodedFrame, u32, u32), DeviceError> {
-    // True zero-decode fast path for PNG when no ROI and dimensions already fit `max_size`.
-    if options.encoding == FrameEncoding::Png
+    use crate::model::ObserveOverlay;
+    let paint = match options.overlay.unwrap_or_default() {
+        ObserveOverlay::Grid => true,
+        ObserveOverlay::Numbered => !nodes.is_empty(),
+        ObserveOverlay::None => false,
+    };
+    // True zero-decode fast path for PNG when no rendering is requested.
+    if !paint && options.encoding == FrameEncoding::Png
         && options.roi.is_none()
         && raw_encoded.len() >= 24
         && raw_encoded.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -265,7 +274,7 @@ pub(crate) fn transcode_image_bytes_for_observe(
     let src_w = rgba.width();
     let src_h = rgba.height();
 
-    let encoded = encode_rgba_for_observe(rgba.into_raw(), src_w, src_h, options)?;
+    let encoded = encode_rgba_for_observe(rgba.into_raw(), src_w, src_h, options, nodes)?;
     Ok((encoded, src_w, src_h))
 }
 
@@ -333,6 +342,7 @@ mod tests {
                 max_size: Some((32, 16)),
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("encode translucent scaled PNG");
         assert_eq!((encoded.width, encoded.height), (32, 16));
@@ -366,6 +376,7 @@ mod tests {
                 encoding: FrameEncoding::Png,
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("full PNG");
         assert_eq!((full.width, full.height), (80, 60));
@@ -390,6 +401,7 @@ mod tests {
                 max_size: Some((30, 20)),
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("roi + scale");
         assert_eq!((cropped_scaled.width, cropped_scaled.height), (30, 20));
@@ -425,6 +437,7 @@ mod tests {
                 quality: Some(35),
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("q35 jpeg");
         let high_q = encode_rgba_for_observe(
@@ -436,6 +449,7 @@ mod tests {
                 quality: Some(95),
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("q95 jpeg");
         let default_q = encode_rgba_for_observe(
@@ -447,6 +461,7 @@ mod tests {
                 quality: None,
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("default q82 jpeg");
 
@@ -464,6 +479,32 @@ mod tests {
     }
 
     #[test]
+    fn numbered_overlay_on_remote_rgba_and_png_uses_the_same_frame_nodes() {
+        let options = ObserveOptions {
+            overlay: Some(crate::model::ObserveOverlay::Numbered),
+            ..Default::default()
+        };
+        let nodes = [divekit_contract::AxNodeSummary {
+            node_ref: "save".into(),
+            role: "button".into(),
+            label: None,
+            value: None,
+            states: vec![],
+            bounds: Some(Rect { x: 10, y: 8, width: 1, height: 1 }),
+            is_password: false,
+        }];
+        let raw = vec![0; 80 * 60 * 4];
+        let plain = encode_rgba_for_observe(raw.clone(), 80, 60, &options, &[]).unwrap();
+        let direct = encode_rgba_for_observe(raw, 80, 60, &options, &nodes).unwrap();
+        let (transcoded, _, _) = transcode_image_bytes_for_observe(&plain.bytes, &options, &nodes).unwrap();
+        for frame in [direct, transcoded] {
+            let image = divekit_frame::decode_rgba_image(&frame.bytes).unwrap();
+            assert_eq!(image.get_pixel(15, 10).0, [246, 244, 239, 255]);
+            assert_eq!(image.get_pixel(0, 0).0, [0; 4]);
+        }
+    }
+
+    #[test]
     fn transcode_png_passthrough_fast_path_preserves_exact_bytes() {
         let rgba = synthetic_gradient_rgba(40, 30, false);
         let original = encode_rgba_for_observe(
@@ -474,6 +515,7 @@ mod tests {
                 encoding: FrameEncoding::Png,
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("original PNG");
         // Fit within max_size and no ROI -> must forward exact bytes untouched.
@@ -484,6 +526,7 @@ mod tests {
                 max_size: Some((80, 80)),
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("png passthrough");
         assert_eq!((src_w, src_h), (40, 30));
@@ -497,6 +540,7 @@ mod tests {
                 max_size: Some((20, 20)),
                 ..ObserveOptions::default()
             },
+            &[],
         )
         .expect("png downscale");
         assert_eq!((src_w2, src_h2), (40, 30));

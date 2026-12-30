@@ -659,7 +659,7 @@ impl DeviceAdapter for V42DeviceAdapter {
             } else {
                 None
             };
-            let (encoded, _, _) = transcode_image_bytes_for_observe(&raw_bytes, &opts)?;
+            let (encoded, _, _) = transcode_image_bytes_for_observe(&raw_bytes, &opts, &[])?;
             let obs_id = if opts.passive {
                 self.obs_seq.load(Ordering::Relaxed)
             } else {

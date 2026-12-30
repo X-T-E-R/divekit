@@ -979,7 +979,7 @@ impl V42ControlSession {
 
     /// Sends an allowlisted control op with default command timeout.
     pub async fn command(&self, op: &str, params: Value) -> Result<Value, RemoteDriverError> {
-        self.command_with_optional_timeout(op, params, None).await
+        self.command_with_deadline_ms(op, params, None).await
     }
 
     /// Sends an allowlisted control op with an explicit response timeout in ms.
@@ -991,13 +991,29 @@ impl V42ControlSession {
         params: Value,
         timeout_ms: u64,
     ) -> Result<Value, RemoteDriverError> {
-        self.command_with_optional_timeout(op, params, Some(Duration::from_millis(timeout_ms)))
-            .await
+        self.command_with_deadline_ms(op, params, Some(timeout_ms)).await
+    }
+
+    /// Same units and policy as `V42ControlConfig::command_timeout_ms`:
+    /// `None` inherits the session, `Some(0)` waits indefinitely, otherwise milliseconds.
+    pub async fn command_with_deadline_ms(
+        &self,
+        op: &str,
+        params: Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, RemoteDriverError> {
+        let timeout = match timeout_ms {
+            None => Some(Duration::ZERO),
+            Some(0) => None,
+            Some(ms) => Some(Duration::from_millis(ms)),
+        };
+        self.command_with_optional_timeout(op, params, timeout).await
     }
 
     /// Sends an allowlisted control op with an optional response timeout.
     ///
-    /// `None` inherits the session deadline; `Some(Duration::ZERO)` disables it.
+    /// Legacy duration API: `None` waits indefinitely; `Some(Duration::ZERO)`
+    /// inherits the session deadline. Positive durations override the session.
     /// Extended ops require `status.control_ops` mapping each op to an array
     /// of supported top-level fields. Never drop a field or replay via legacy ops.
     pub async fn command_with_optional_timeout(
@@ -1033,9 +1049,12 @@ impl V42ControlSession {
         } else {
             sanitize_control_op(op, &params)?
         };
-        let deadline = timeout.unwrap_or_else(|| Duration::from_millis(self.default_timeout_ms));
-        self.execute_command(op, clean, (!deadline.is_zero()).then_some(deadline))
-            .await
+        let deadline = match timeout {
+            Some(Duration::ZERO) => (self.default_timeout_ms != 0)
+                .then(|| Duration::from_millis(self.default_timeout_ms)),
+            explicit => explicit,
+        };
+        self.execute_command(op, clean, deadline).await
     }
 
     async fn execute_command(
