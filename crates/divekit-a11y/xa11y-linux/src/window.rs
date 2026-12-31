@@ -882,14 +882,20 @@ struct X11Candidate {
 
 impl X11WindowBackend {
     fn new() -> Result<Self> {
-        Self::connect(None)
+        let (conn, screen_num) = crate::host::connect_x11().map_err(platform)?;
+        Self::from_connection(conn, screen_num)
     }
 
-    /// Connect to `display` (`None` reads `$DISPLAY`) and read the window
-    /// manager's capabilities once. The isolated-Xvfb tests pass their own
-    /// display so they exercise the same detection as production.
+    /// Connect to `display`. The isolated-Xvfb tests pass their own display so
+    /// they exercise the same detection as production.
+    #[cfg(test)]
     fn connect(display: Option<&str>) -> Result<Self> {
         let (conn, screen_num) = RustConnection::connect(display).map_err(platform)?;
+        Self::from_connection(conn, screen_num)
+    }
+
+    /// Read the window manager's capabilities once.
+    fn from_connection(conn: RustConnection, screen_num: usize) -> Result<Self> {
         let root = conn
             .setup()
             .roots

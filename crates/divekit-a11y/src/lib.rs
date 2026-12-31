@@ -68,6 +68,9 @@ pub use xa11y_macos;
 
 #[cfg(all(target_os = "linux", feature = "semantic-actions"))]
 pub use xa11y_linux;
+/// A host started outside the graphical session names its X11 server here instead of through `DISPLAY`.
+#[cfg(all(target_os = "linux", feature = "tree"))]
+pub use xa11y_linux::{X11Connector, set_x11_connector};
 
 /// Upstream `xa11y` commit pinned for this four-crate import.
 pub const XA11Y_UPSTREAM_COMMIT: &str = "1d834b4f421bcc25d6fa1bf39f0c255d3d00612c";

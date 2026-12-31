@@ -10,6 +10,18 @@ use x11rb::{
 };
 type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Opens a connection to the host's X11 session and returns it with the screen number.
+pub type X11Connector = Arc<dyn Fn() -> io::Result<(RustConnection, usize)> + Send + Sync>;
+
+static CONNECTOR: std::sync::RwLock<Option<X11Connector>> = std::sync::RwLock::new(None);
+
+/// Names the X11 seat to monitor for a host started outside the graphical session, which has no usable
+/// `DISPLAY` or `XAUTHORITY`. While a connector is installed, [`InputMonitor::start`] connects through it
+/// and does not consult `WAYLAND_DISPLAY` or `XDG_SESSION_TYPE`. `None` restores the environment.
+pub fn set_x11_connector(connector: Option<X11Connector>) {
+    *CONNECTOR.write().unwrap_or_else(std::sync::PoisonError::into_inner) = connector;
+}
+
 /// Raw events carry a master deviceid and, from XI 2.1, the actual sourceid.
 /// Only XTEST slave devices are synthetic. Unknown IDs count as human input.
 pub struct XInputSources {
@@ -183,15 +195,24 @@ pub(crate) fn convert(
 }
 
 pub(super) fn run(tx: Events, ready: Ready, stop: &AtomicBool) -> io::Result<()> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "XWayland cannot monitor the Wayland seat",
-        ));
-    }
-    let (conn, screen) = x11rb::connect(None).map_err(io::Error::other)?;
+    let connector = CONNECTOR
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let (conn, screen) = match connector {
+        Some(connect) => connect()?,
+        None => {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "XWayland cannot monitor the Wayland seat",
+                ));
+            }
+            RustConnection::connect(None).map_err(io::Error::other)?
+        }
+    };
     let mut sources = XInputSources::query(&conn).map_err(io::Error::other)?;
     select_events(&conn, conn.setup().roots[screen].root).map_err(io::Error::other)?;
     let mut fd = libc::pollfd {
