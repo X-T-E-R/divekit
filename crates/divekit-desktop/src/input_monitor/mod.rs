@@ -28,6 +28,8 @@ pub use platform::marker;
 #[cfg(target_os = "linux")]
 #[path = "x11.rs"]
 pub(crate) mod platform;
+#[cfg(target_os = "linux")]
+pub use platform::{X11Connector, set_x11_connector};
 
 pub struct InputMonitor {
     events: mpsc::Receiver<InputEvent>,
@@ -40,7 +42,8 @@ type Events = mpsc::Sender<InputEvent>;
 
 impl InputMonitor {
     /// Returns only after OS registration, or reports the startup error after cleanup.
-    /// Linux monitors the X11 seat on DISPLAY, not a native Wayland session.
+    /// Linux monitors the X11 seat on DISPLAY, or the one named with [`set_x11_connector`], not a native
+    /// Wayland session.
     pub fn start() -> io::Result<Self> {
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         return Self::spawn(platform::run);

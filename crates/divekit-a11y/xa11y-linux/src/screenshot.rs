@@ -53,7 +53,7 @@ impl LinuxScreenshot {
     pub fn new() -> Result<Self> {
         match select_backend("XA11Y_LINUX_SCREENSHOT_BACKEND", "screenshot capture")? {
             DesktopBackend::X11 => {
-                let (conn, screen_num) = RustConnection::connect(None)
+                let (conn, screen_num) = crate::host::connect_x11()
                     .map_err(|e| Error::platform(-1, format!("X11 connect: {e}")))?;
                 let screen = conn
                     .setup()

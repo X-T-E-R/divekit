@@ -312,7 +312,7 @@ impl X11InputBackend {
     }
 
     fn new() -> Result<Self> {
-        let (conn, screen_num) = RustConnection::connect(None).map_err(platform)?;
+        let (conn, screen_num) = crate::host::connect_x11().map_err(platform)?;
         let setup = conn.setup().clone();
         let screen: &Screen = setup
             .roots

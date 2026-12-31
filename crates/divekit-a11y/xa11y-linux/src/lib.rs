@@ -48,6 +48,9 @@ mod wayland_keymap;
 mod wayland_layout;
 
 #[cfg(target_os = "linux")]
+mod host;
+
+#[cfg(target_os = "linux")]
 mod scale;
 
 #[cfg(all(target_os = "linux", feature = "capture"))]
@@ -61,6 +64,9 @@ mod window;
 
 #[cfg(target_os = "linux")]
 pub use atspi::LinuxProvider;
+
+#[cfg(target_os = "linux")]
+pub use host::{X11Connector, set_x11_connector};
 
 #[cfg(all(target_os = "linux", feature = "physical-input"))]
 pub use input::LinuxInputProvider;

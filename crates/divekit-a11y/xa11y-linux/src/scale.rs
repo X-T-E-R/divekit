@@ -64,10 +64,18 @@ const INTEGER_EPS: f64 = 0.05;
 
 /// The scale relating AT-SPI bounds and input points to logical coordinates.
 /// Detected once, then cached. `1.0` on anything but a pure-X11 integer-scaled
-/// session — see the module docs.
+/// session — see the module docs. With a host X11 connector, a session that
+/// cannot be reached yet gives `1.0` without caching it, so the scale is read
+/// once the session is up.
 pub fn coordinate_scale() -> f64 {
     static SCALE: OnceLock<f64> = OnceLock::new();
-    *SCALE.get_or_init(detect_x11_scale)
+    if let Some(scale) = SCALE.get() {
+        return *scale;
+    }
+    match detect_x11_scale() {
+        Some(scale) => *SCALE.get_or_init(|| scale),
+        None => 1.0,
+    }
 }
 
 /// The physical-to-logical ratio of captured pixels. Equals
@@ -78,28 +86,28 @@ pub fn coordinate_scale() -> f64 {
 /// `screenshot::LinuxScreenshot::new`, so the reported scale always belongs
 /// to the backend that produced the pixels.
 pub fn screenshot_scale() -> f64 {
-    static SCALE: OnceLock<f64> = OnceLock::new();
-    *SCALE.get_or_init(|| {
-        match select_backend("XA11Y_LINUX_SCREENSHOT_BACKEND", "screenshot capture") {
-            Ok(DesktopBackend::X11) => coordinate_scale(),
-            Ok(DesktopBackend::Wayland) => wayland_output_scale().unwrap_or(1.0),
-            Err(_) => 1.0,
-        }
-    })
+    static WAYLAND: OnceLock<f64> = OnceLock::new();
+    match select_backend("XA11Y_LINUX_SCREENSHOT_BACKEND", "screenshot capture") {
+        Ok(DesktopBackend::X11) => coordinate_scale(),
+        Ok(DesktopBackend::Wayland) => *WAYLAND.get_or_init(|| wayland_output_scale().unwrap_or(1.0)),
+        Err(_) => 1.0,
+    }
 }
 
 /// X11 `Xft.dpi`-derived integer scale. `1.0` under Wayland (coordinates are
-/// logical there) or when there is no X display.
-fn detect_x11_scale() -> f64 {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        return 1.0;
+/// logical there) or when there is no X display. `None` when the host's X11
+/// session cannot be reached yet.
+fn detect_x11_scale() -> Option<f64> {
+    let hosted = crate::host::hosted();
+    if !hosted
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none())
+    {
+        return Some(1.0);
     }
-    if std::env::var_os("DISPLAY").is_none() {
-        return 1.0;
-    }
-    match read_xft_dpi() {
-        Some(dpi) => scale_from_dpi(dpi),
-        None => 1.0,
+    match crate::host::connect_x11() {
+        Ok((conn, screen_num)) => Some(read_xft_dpi(&conn, screen_num).map_or(1.0, scale_from_dpi)),
+        Err(_) if hosted => None,
+        Err(_) => Some(1.0),
     }
 }
 
@@ -107,8 +115,7 @@ fn detect_x11_scale() -> f64 {
 /// property. Returns `None` on any X failure or if the resource is absent —
 /// callers degrade to `1.0`, never an error (a DPI query must not fail a tree
 /// read or a capture).
-fn read_xft_dpi() -> Option<f64> {
-    let (conn, screen_num) = RustConnection::connect(None).ok()?;
+fn read_xft_dpi(conn: &RustConnection, screen_num: usize) -> Option<f64> {
     let root = conn.setup().roots.get(screen_num)?.root;
     let reply = conn
         .get_property(

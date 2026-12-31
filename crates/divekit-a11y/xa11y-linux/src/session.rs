@@ -22,6 +22,13 @@ struct SessionEnvironment {
 
 impl SessionEnvironment {
     fn current() -> Self {
+        if crate::host::hosted() {
+            return Self {
+                display: true,
+                wayland_display: false,
+                session_type: Some(DesktopBackend::X11),
+            };
+        }
         let session_type = std::env::var("XDG_SESSION_TYPE").ok().and_then(|value| {
             match value.to_ascii_lowercase().as_str() {
                 "x11" => Some(DesktopBackend::X11),
